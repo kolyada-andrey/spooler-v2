@@ -4,25 +4,9 @@ on:
   push:
     branches: [ "main" ]
   pull_request:
-  workflow_dispatch:
-    inputs:
-      pr:
-        description: Open pull request number
-        required: true
-        type: string
-      commit:
-        description: Full SHA of the reviewed PR head commit
-        required: true
-        type: string
 
 permissions:
   contents: read
-
-# The Compose stack uses host networking, so two deployments on this runner
-# cannot safely coexist. Queue rather than interrupt an in-progress deploy.
-concurrency:
-  group: compose-deploy-${{ github.repository }}-${{ github.event_name == 'pull_request' && github.run_id || 'main' }}
-  cancel-in-progress: false
 
 jobs:
   validate-compose:
@@ -33,43 +17,14 @@ jobs:
     - name: Validate Compose configuration
       run: docker compose config --quiet
 
-  deploy-source:
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      commit: ${{ steps.source.outputs.commit }}
-    steps:
-    - name: Resolve deployment commit
-      id: source
-      shell: bash
-      env:
-        GH_TOKEN: ${{ github.token }}
-        PR_NUMBER: ${{ inputs.pr }}
-        PR_COMMIT: ${{ inputs.commit }}
-      run: |
-        if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-          echo "commit=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
-          exit 0
-        fi
-
-        if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ || ! "$PR_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
-          echo "::error::Enter a PR number and its full 40-character head commit SHA."
-          exit 1
-        fi
-
-        head="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq 'select(.state == "open") | .head.sha')"
-        if [[ "$head" != "$PR_COMMIT" ]]; then
-          echo "::error::The PR is closed or its head changed. Check the PR and run again with the reviewed SHA."
-          exit 1
-        fi
-        echo "commit=$head" >> "$GITHUB_OUTPUT"
-
   build:
-    needs: deploy-source
+    name: Deploy Compose
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id)
     runs-on: self-hosted
+    # PR and main runs share one stack on the host network.
+    concurrency:
+      group: compose-deploy-${{ github.repository }}
+      cancel-in-progress: false
     env:
       # A stable name lets each run replace the stack deployed by the last one.
       COMPOSE_PROJECT_NAME: spooler-ci
@@ -77,7 +32,6 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       with:
-        ref: ${{ needs.deploy-source.outputs.commit }}
         persist-credentials: false
 
     - name: Validate Compose and build the image
