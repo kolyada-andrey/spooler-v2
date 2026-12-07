@@ -178,8 +178,11 @@ async def test_metadata_assigns_single_spool_without_creating_a_canvas_slot(
     """Single-material metadata assigns the printer, never a fake Slot 1."""
     printer._current_filename = "single-material.gcode"
     printer._cc2_state["print_status"] = {"state": "printing"}
-    monkeypatch.setattr(state, "tray_map", {})
+    old_links = {"pid1": {"0": 8, "1": 8}}
+    monkeypatch.setattr(state, "tray_map", old_links)
+    monkeypatch.setattr(state, "tray_spools", {"pid1": [{"spool_id": 8}]})
     assigned = []
+    messages = []
     printer._acct = PrintAccounting(filename=printer._current_filename)
     printer._acct.observe(10)
 
@@ -195,15 +198,26 @@ async def test_metadata_assigns_single_spool_without_creating_a_canvas_slot(
         return True
 
     monkeypatch.setattr("printers.cc2.spoolman_assign", assign_spool)
+    async def record_message(message):
+        messages.append(message)
+
+    monkeypatch.setattr(state, "broadcast_to_browsers", record_message)
 
     await printer._auto_link_spools_from_metadata({
         "filename": "single-material.gcode",
         "color_map": [{"t": 0, "name": "PLA", "color": "FFFFFF"}],
     })
 
-    assert state.tray_map == {}
+    assert state.tray_map == {"pid1": {"0": 8, "1": 8}}
     assert assigned == [("pid1", 42)]
     assert printer._acct.finish() == {42: 10}
+    assert messages[0] == {"type": "spool_assignment_changed", "printer_id": "pid1"}
+    assert messages[1]["printer"]["status"]["canvas_present"] is False
+    assert messages[1]["printer"]["tray_spools"] == []
+
+    printer._prev_state_str = "printing"
+    printer._apply_cc2_status()
+    assert printer.status["canvas_present"] is False
 
 
 # ── Device attributes (method 1001) ──────────────────────────────────────────

@@ -531,7 +531,10 @@ class PrinterConnection:
             # The joined tray→Spoolman inventory (state.tray_spools, computed
             # by spoolman.rebuild_tray_spools). A memory read: the printer
             # layer never talks to Spoolman. [] when no tray is linked.
-            "tray_spools":     list(state.tray_spools.get(self.id) or []),
+            "tray_spools": (
+                [] if self.status.get("canvas_present") is False
+                else list(state.tray_spools.get(self.id) or [])
+            ),
         }
 
     def save_accounting_now(self) -> None:

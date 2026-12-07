@@ -55,10 +55,11 @@ def test_density_is_the_default_when_the_active_tray_has_no_link(monkeypatch):
     assert spoolman.last_spool_info("p")["status"] == "none"
 
 
-def test_density_still_uses_the_location_on_a_single_spool_printer(monkeypatch):
-    p = _printer()
+@pytest.mark.parametrize("old_tray_links", [{}, {"0": 8, "1": 8}])
+def test_density_still_uses_the_location_on_a_single_spool_printer(monkeypatch, old_tray_links):
+    p = _printer(status={"canvas_present": False})
     monkeypatch.setattr(state, "printers", {"p": p})
-    monkeypatch.setattr(state, "tray_map", {})
+    monkeypatch.setattr(state, "tray_map", {"p": old_tray_links})
     with patch("spoolman.urllib.request.urlopen") as urlopen:
         urlopen.return_value = _response([{"id": 2, "filament": {"density": 1.24}}])
         assert spoolman.get_spool_density("p") == 1.24

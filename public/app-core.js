@@ -314,6 +314,9 @@ function handleMessage(msg) {
       Object.values(printers).forEach(p => renderPrinter(p));
       toast(`Spool low: ${spoolName(msg.spool)} — ${spoolRemaining(msg.spool)}g remaining`);
       break;
+    case "spool_assignment_changed":
+      fetchSpools();
+      break;
     case "file_list":
       if (msg.printer_id === _currentFilePrinterId) renderFileList(msg.files, msg.error);
       break;

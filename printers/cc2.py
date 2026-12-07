@@ -182,6 +182,7 @@ class CC2Connection(PrinterConnection):
         self._unanswered          = 0  # requests sent since the printer last answered this client
         self._prev_active_tray_id = -2  # sentinel: not yet seen
         self._canvas_locations_synced = False
+        self._single_spool_confirmed = False
         self._pending_thumb_fut: asyncio.Future | None = None
         self._pending_meta_fut:  asyncio.Future | None = None
         self._pending_thumb_filename = ""
@@ -915,10 +916,14 @@ class CC2Connection(PrinterConnection):
                 except (TypeError, ValueError):
                     pass
             self._on_tray_change(spool_id, from_idle=True)
+            self._single_spool_confirmed = True
+            self.status["canvas_present"] = False
             log.info(
                 f"[Printer {self.name}] Auto-assigned spool {spool_id} "
                 f"({material} {color})"
             )
+            await state.broadcast_to_browsers({"type": "spool_assignment_changed", "printer_id": self.id})
+            await self._broadcast_state()
             return
 
         mapping_changed = False
@@ -1474,8 +1479,9 @@ class CC2Connection(PrinterConnection):
                 asyncio.get_running_loop().run_in_executor(
                     None, self._sync_spoolman_locations,
                 )
-            self.status["canvas_info"] = {**ci, "active_tray_id": int(ci["active_tray_id"])}
             active_tray = int(ci["active_tray_id"])
+            self.status["canvas_info"] = {**ci, "active_tray_id": active_tray}
+            self._single_spool_confirmed = False
             if active_tray != self._prev_active_tray_id:
                 from_idle = self._prev_active_tray_id < 0
                 self._prev_active_tray_id = active_tray
@@ -1484,3 +1490,5 @@ class CC2Connection(PrinterConnection):
                 loop.run_in_executor(None, self._update_filament_density)
                 self._on_tray_change(spool_id, from_idle=from_idle)
                 log.info(f"[Printer {self.name}] Active tray changed → {active_tray}, spool {spool_id}")
+        elif self._single_spool_confirmed:
+            self.status["canvas_present"] = False

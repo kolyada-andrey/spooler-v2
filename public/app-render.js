@@ -509,6 +509,7 @@ function _canvasTrays(printer) {
 // ones included — instead of the single-spool row, which can show at most one.
 // Returns the number of slots to show, or 0 when there is nothing to show.
 function _fallbackCanvasSlots(printer) {
+  if (printer.status?.canvas_present === false) return 0;
   // Reported Canvas trays are rendered by the Canvas block above.
   if (_canvasTrays(printer).length) return 0;
   const linked = Object.keys(trayMap[printer.id] || {}).map(Number).filter(n => Number.isInteger(n) && n >= 0);

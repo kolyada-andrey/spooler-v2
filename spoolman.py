@@ -816,13 +816,17 @@ def last_spool_info(printer_id: str) -> dict:
 def _tray_filament_target(printer_id: str) -> tuple[bool, int | None]:
     """(is a tray printer, the active tray's linked spool id).
 
-    A printer is a tray printer when it reports Canvas trays or has tray links.
+    A printer is a tray printer when it reports Canvas trays or has tray links,
+    unless it has confirmed a direct single-spool assignment.
     On one, the filament feeding the extruder is the active tray's linked
     spool — not "whichever spool Spoolman returns first for the printer's
     location", which is ambiguous once every linked spool shares that
     location."""
     p = _state.printers.get(printer_id)
-    ci = (getattr(p, "status", None) or {}).get("canvas_info") or {}
+    status = getattr(p, "status", None) or {}
+    if status.get("canvas_present") is False:
+        return False, None
+    ci = status.get("canvas_info") or {}
     links = _state.tray_map.get(printer_id) or {}
     is_tray = bool(ci.get("canvas_list")) or bool(links)
     active = ci.get("active_tray_id", -1)
