@@ -16,15 +16,19 @@ deliberately never represented here — a wrong value for those could lock the
 user out, so they stay env-var-only and read-only in the UI.
 """
 
+import logging
 import json
 import os
 import stat
 import threading
 import time
 import urllib.parse
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from persistence import DATA_DIR, _atomic_write
+
+log = logging.getLogger(__name__)
 
 INTEGRATIONS_FILE = DATA_DIR / "integrations.json"
 _lock = threading.Lock()
@@ -54,8 +58,8 @@ LOCK_CONFIG = os.getenv("SPOOLER_LOCK_CONFIG", "").lower() in ("1", "true", "yes
 class Field:
     key: str            # "spoolman.url"
     label: str
-    type: str            # "url" | "text" | "secret" | "int" | "bool"
-    env: str = None      # environment variable used as the default value source
+    type: str            # "url" | "text" | "secret" | "int" | "bool" | "path"
+    env: str | None = None  # environment variable used as the default value source
     default: object = None
     schemes: tuple = ()  # allowed URL schemes, e.g. ("http", "https")
 
@@ -75,8 +79,69 @@ FIELDS: dict = {
     "spoolman.auth_pass": Field(
         key="spoolman.auth_pass", label="Basic auth password (optional)", type="secret", default="",
     ),
+    "spoolman.external_url": Field(
+        key="spoolman.external_url", label="Spoolman URL for the browser (optional)", type="url", default="",
+        schemes=("http", "https"), env="SPOOLMAN_EXTERNAL_URL",
+    ),
     "slicer.url": Field(
         key="slicer.url", label="Slicer URL", type="url", default="", schemes=("http", "https"),
+    ),
+    "ntfy.url": Field(
+        key="ntfy.url", label="ntfy server", type="url", default="https://ntfy.sh",
+        schemes=("http", "https"),
+    ),
+    "ntfy.topic": Field(key="ntfy.topic", label="ntfy topic", type="text", default=""),
+    "ntfy.token": Field(key="ntfy.token", label="ntfy access token (optional)", type="secret", default=""),
+    "telegram.token": Field(key="telegram.token", label="Telegram bot token", type="secret", default=""),
+    "telegram.chat_id": Field(key="telegram.chat_id", label="Telegram chat ID", type="text", default=""),
+    "telegram.thread_id": Field(key="telegram.thread_id", label="Telegram topic number (optional, for groups with topics)", type="text", default=""),
+    "discord.webhook": Field(key="discord.webhook", label="Discord webhook address", type="secret", default=""),
+    "webhook.url": Field(key="webhook.url", label="Webhook address", type="secret", default=""),
+    "mqtt.url": Field(
+        key="mqtt.url", label="MQTT broker address", type="url",
+        env="MQTT_URL", default="", schemes=("mqtt", "mqtts"),
+    ),
+    "mqtt.username": Field(
+        key="mqtt.username", label="MQTT username (optional)", type="text", default="",
+        env="MQTT_USERNAME",
+    ),
+    "mqtt.password": Field(
+        key="mqtt.password", label="MQTT password (optional)", type="secret", default="",
+        env="MQTT_PASSWORD",
+    ),
+    "mqtt.tls_ca": Field(
+        key="mqtt.tls_ca", label="TLS CA bundle file (optional, mqtts:// only)",
+        type="path", env="MQTT_TLS_CA", default="",
+    ),
+    "mqtt.home_assistant": Field(
+        key="mqtt.home_assistant", label="Publish Home Assistant discovery entities",
+        type="bool", default=True,
+    ),
+    "mqtt.camera_interval": Field(
+        key="mqtt.camera_interval",
+        label="Camera snapshot cadence while printing (seconds)",
+        type="int", env="MQTT_CAMERA_INTERVAL", default=10,
+    ),
+    "spaghetti.url": Field(
+        key="spaghetti.url", label="Detector address (Obico ML API)", type="url", default="",
+        schemes=("http", "https"),
+    ),
+    "spaghetti.token": Field(key="spaghetti.token", label="Detector access token (optional)", type="secret", default=""),
+    "spaghetti.spooler_url": Field(
+        key="spaghetti.spooler_url", label="Spooler's address as the detector sees it", type="url", default="",
+        schemes=("http", "https"),
+    ),
+    "spaghetti.threshold": Field(key="spaghetti.threshold", label="Sensitivity: confidence % that counts (10-95)", type="int", default=50),
+    "spaghetti.frames": Field(key="spaghetti.frames", label="Pictures in a row before alerting (1-10)", type="int", default=3),
+    "spaghetti.interval_s": Field(key="spaghetti.interval_s", label="Seconds between pictures (15-600)", type="int", default=60),
+    "dataset.dir": Field(
+        key="dataset.dir", label="Folder for the pictures (full path, empty = off)", type="path",
+        env="SPOOLER_DATASET_DIR", default="",
+    ),
+    "dataset.interval_s": Field(key="dataset.interval_s", label="Seconds between pictures (10-600)", type="int", default=30),
+    "control.idle_heater_min": Field(
+        key="control.idle_heater_min", label="Idle guard: minutes before unused heaters turn off (0 = off)",
+        type="int", default=30,
     ),
     "backup.interval_days": Field(
         key="backup.interval_days", label="Automatic backup interval (days)", type="int",
@@ -170,6 +235,11 @@ def _validate(field: Field, value):
         if not parsed.netloc:
             raise ConfigError(f"{field.label}: not a valid URL.")
         return value.rstrip("/")
+    if field.type == "path":
+        value = str(value).strip()
+        if value and (not value.startswith("/") or ".." in value.split("/")):
+            raise ConfigError(f"{field.label}: use a full path starting with / and without '..'.")
+        return value.rstrip("/") if len(value) > 1 else value
     if field.type == "bool":
         if isinstance(value, bool):
             return value
@@ -221,16 +291,24 @@ def _dispatch(key: str, value) -> None:
             try:
                 callback(key, value)
             except Exception as e:
-                print(f"[Config] on_change callback for {key!r} failed: {e}")
+                log.warning(f"[Config] on_change callback for {key!r} failed: {e}")
 
 
-def on_change(prefix: str, callback) -> None:
+def on_change(prefix: str, callback) -> Callable[[], None]:
     """Register callback(key, value) invoked whenever a field whose key
     starts with `prefix` changes via set() or clear() -- e.g. prefix
     "spoolman." for anything Spoolman-related. Lets a service with a
     persistent connection (a future MQTT client, say) reconnect immediately
-    instead of needing a restart."""
+    instead of needing a restart. Returns a remover, so the registrant
+    (e.g. channels.wire) can take its listener back when re-wired."""
     _on_change.append((prefix, callback))
+
+    def remove() -> None:
+        try:
+            _on_change.remove((prefix, callback))
+        except ValueError:
+            pass
+    return remove
 
 
 def describe_all() -> list:

@@ -5,46 +5,72 @@ Browser WebSocket handler: connection management and action dispatch.
 import asyncio
 import ipaddress
 import json
+import logging
 import uuid
 
+import power
+import printer_actions
+import power_vendors
 import state
-from auth import AUTH_ENABLED, _parse_sid, _validate_session
+import buttons
+import features
+from auth import AUTH_ENABLED, _parse_sid, _session_user, _validate_session
+import users
+
+
+def _ws_user(ws) -> str:
+    return getattr(ws, "_spooler_user", "")
+
+
+def _ws_can_see(ws, printer_id: str) -> bool:
+    user = _ws_user(ws)
+    if not AUTH_ENABLED or not user:
+        return True
+    return users.can_see_printer(user, printer_id)
+
+
+def _ws_has(ws, perm: str) -> bool:
+    """Same rule as auth.has_permission: login off or no bound identity → allowed."""
+    user = _ws_user(ws)
+    if not AUTH_ENABLED or not user:
+        return True
+    return users.has_permission(user, perm)
+
+
+# Permission each browser action needs. Anything not listed (including
+# actions added later) needs printer.control, so a new action is never open
+# to a viewer by accident.
+ACTION_PERMISSIONS = {
+    "list_printers": "view", "status": "view", "camera_on": "view",
+    "list_files": "view", "get_file_info": "view",
+    "discover": "printers.manage", "add_printer": "printers.manage",
+    "remove_printer": "printers.manage", "update_printer": "printers.manage",
+    "link_tray": "filament.manage",
+    "start_print": "print.start",
+    "delete_file": "print.queue", "delete_files": "print.queue",
+    # T12 advanced control
+    "set_temperature": "printer.advanced", "set_fan": "printer.advanced",
+    "move_axis": "printer.advanced", "home": "printer.advanced",
+    "auto_level": "printer.advanced", "heaters_off": "printer.advanced",
+    "pid_calibrate": "printer.advanced", "shaper_calibrate": "printer.advanced",
+    # Webhook buttons
+    "list_buttons": "view", "run_button": "buttons.trigger",
+    "save_button": "settings.manage", "delete_button": "settings.manage",
+    "detect_power_vendor": "settings.manage",
+    "list_power_targets": "settings.manage",
+    "test_power_button": "settings.manage",
+    "convert_button": "settings.manage",
+    "cancel_auto_off": "buttons.trigger",
+}
+DEFAULT_ACTION_PERMISSION = "printer.control"
 from discovery import discover_cc2_printers, discover_printers
 from persistence import save_printers, save_tray_map
 from printers import PRINTER_TYPES, make_printer
-from spoolman import spoolman_assign, spoolman_set_location
-from printers.protocol import (
-    CMD_CAMERA, CMD_DELETE_FILES, CMD_LIGHT, CMD_LIST_FILES,
-    CMD_PAUSE, CMD_RESUME, CMD_STATUS, CMD_STOP,
-)
+from spoolman import spoolman_release, spoolman_set_location
+
+log = logging.getLogger(__name__)
 
 MAX_WS_MSG = 1 * 1024 * 1024  # 1 MB
-
-# One pending light-refresh task per printer — cancelled when a new light command arrives
-_light_refresh_tasks: dict = {}
-
-
-async def _run_light_refresh(printer) -> None:
-    try:
-        if printer.printer_type == "cc2":
-            await asyncio.sleep(0.5)
-            await printer.send_cmd(1002)
-            await asyncio.sleep(1.5)
-            await printer.send_cmd(1002)
-        else:
-            await asyncio.sleep(0.4)
-            await printer.send_cmd(CMD_STATUS, {})
-    except asyncio.CancelledError:
-        pass
-    finally:
-        _light_refresh_tasks.pop(printer.id, None)
-
-
-def _schedule_light_refresh(printer) -> None:
-    old = _light_refresh_tasks.pop(printer.id, None)
-    if old:
-        old.cancel()
-    _light_refresh_tasks[printer.id] = asyncio.create_task(_run_light_refresh(printer))
 
 
 def _valid_ip_or_host(value: str) -> bool:
@@ -68,20 +94,19 @@ async def browser_handler(websocket) -> None:
         token = _parse_sid(cookie_header)
         valid = _validate_session(token)
         if not valid:
-            print(
-                "[Browser][Auth] Rejected WS connection — "
-                f"cookie_header_present={bool(cookie_header)} "
-                f"token_found={bool(token)} "
-                f"token_prefix={token[:8] if token else None!r}"
-            )
+            # No token material here: even an 8-character prefix is a secret
+            # fragment, and a stale cookie after a restart is routine.
+            log.info("[Browser][Auth] Rejected WS connection — no valid session")
             await websocket.close(1008, "Unauthorized")
             return
 
+    websocket._spooler_user = _session_user(token) if AUTH_ENABLED else ""
     state.browser_clients.add(websocket)
-    print(f"[Browser] Client connected ({len(state.browser_clients)} total)")
+    log.info(f"[Browser] Client connected ({len(state.browser_clients)} total)")
 
     for p in state.printers.values():
-        await websocket.send(json.dumps({"type": "printer_update", "printer": p.to_dict()}))
+        if _ws_can_see(websocket, p.id):
+            await websocket.send(json.dumps({"type": "printer_update", "printer": p.to_dict()}))
     await websocket.send(json.dumps({"type": "tray_map", "tray_map": state.tray_map}))
 
     try:
@@ -94,7 +119,263 @@ async def browser_handler(websocket) -> None:
         pass
     finally:
         state.browser_clients.discard(websocket)
-        print(f"[Browser] Client disconnected ({len(state.browser_clients)} total)")
+        log.info(f"[Browser] Client disconnected ({len(state.browser_clients)} total)")
+
+
+async def _dispatch_printer_action(action, printer, msg) -> str | None:
+    """Route a per-printer action to printer_actions; returns an error message or None."""
+    if action == "pause":
+        return await printer_actions.pause(printer)
+    if action == "resume":
+        return await printer_actions.resume(printer)
+    if action == "stop":
+        return await printer_actions.stop(printer)
+    if action == "status":
+        return await printer_actions.request_status(printer)
+    if action == "light_on":
+        return await printer_actions.set_light(printer, True)
+    if action == "light_off":
+        return await printer_actions.set_light(printer, False)
+    if action == "camera_on":
+        return await printer_actions.camera_on(printer)
+    if action == "list_files":
+        return await printer_actions.list_files(printer)
+    if action == "start_print":
+        return await printer_actions.start_print(printer, msg.get("filename", ""), msg.get("print_opts"))
+    if action == "delete_files":
+        return await printer_actions.delete_files(printer, msg.get("files", []))
+    if action == "delete_file":
+        return await printer_actions.delete_file(printer, msg.get("filename", ""))
+    if action == "get_file_info":
+        printer_actions.get_file_info(printer, msg.get("filename", ""))
+        return None
+    if action == "set_speed":
+        return await printer_actions.set_speed(printer, msg.get("speed"))
+    if action == "set_temperature":
+        return await printer_actions.set_temperature(printer, msg.get("heater"), msg.get("target"))
+    if action == "set_fan":
+        return await printer_actions.set_fan(printer, msg.get("fan"), msg.get("percent"))
+    if action == "move_axis":
+        return await printer_actions.move_axis(printer, msg.get("axis"), msg.get("distance"))
+    if action == "home":
+        return await printer_actions.home(printer, msg.get("axes", "XYZ"))
+    if action == "auto_level":
+        return await printer_actions.auto_level(printer)
+    if action == "heaters_off":
+        return await printer_actions.heaters_off(printer)
+    if action == "pid_calibrate":
+        return await printer_actions.pid_calibrate(printer, msg.get("target"))
+    if action == "shaper_calibrate":
+        return await printer_actions.shaper_calibrate(printer)
+    return None
+
+
+def _power_credentials(msg: dict) -> power_vendors.Credentials:
+    """The credentials a detect/list/test request carries (never stored)."""
+    return power_vendors.Credentials(
+        token=msg.get("token") or None,
+        username=msg.get("username") or None,
+        password=msg.get("password") or None,
+    )
+
+
+async def _handle_button_action(ws, action, msg, printer_id, loop) -> None:
+    """Webhook buttons: list, configure, and fire. Feature-gated; run_button
+    and the CRUD responses broadcast the list so every client stays current."""
+    if not features.is_enabled("webhook_buttons"):
+        await ws.send(json.dumps({"type": "error", "message": "Webhook buttons are turned off"}))
+        return
+
+    if action == "list_buttons":
+        full = _ws_has(ws, "settings.manage")
+        listing = []
+        for b in buttons.list_buttons():
+            placement = b.get("placement")
+            # A button on a printer this client cannot see must not leak that
+            # printer (or the button) through the list.
+            if placement is not None and not _ws_can_see(ws, placement):
+                continue
+            entry = b if full else buttons.public_view(b)
+            if (b.get("kind") or "webhook") == "power":
+                # The switch state is not sensitive; every client that may
+                # see the button gets it, so all browsers show the same state.
+                entry = {**entry, "state": buttons.get_state(b["id"]),
+                         "auto_off_state": power.state_for(b["id"])}
+            listing.append(entry)
+        await ws.send(json.dumps({"type": "buttons", "buttons": listing}))
+        return
+
+    if action == "save_button":
+        try:
+            fields = {
+                "label": msg.get("label"), "url": msg.get("url"),
+                "method": msg.get("method") or "POST",
+                "body": msg.get("body"),
+                "when": msg.get("when") or "any",
+                "kind": msg.get("kind") or "webhook",
+                "confirm": bool(msg.get("confirm")),
+                "placement": msg.get("placement") or None,
+                "token": msg.get("token") or None,
+                "vendor": msg.get("vendor") or "custom",
+                "base_url": msg.get("base_url") or None,
+                "target": msg.get("target") or None,
+                "username": msg.get("username") or None,
+                "password": msg.get("password") or None,
+                "auto_off": bool(msg.get("auto_off")),
+                "auto_off_delay_min": msg.get("auto_off_delay_min"),
+            }
+            placement = fields["placement"]
+            if placement is not None and placement not in state.printers:
+                await ws.send(json.dumps({"type": "error", "message": "Unknown printer"}))
+                return
+            if msg.get("id"):
+                b = buttons.update_button(msg["id"], **fields)
+                if b is None:
+                    await ws.send(json.dumps({"type": "error", "message": "Unknown button"}))
+                    return
+            else:
+                b = buttons.add_button(**fields)
+        except ValueError as e:
+            await ws.send(json.dumps({"type": "error", "message": str(e)}))
+            return
+        # A power button on a built-in vendor can be read right away; without
+        # this the card says "state unknown" until the button is pressed.
+        if b.get("kind") == "power" and b.get("vendor", "custom") != "custom":
+            try:
+                learned = await loop.run_in_executor(
+                    None, power_vendors.read_state, b.get("vendor"),
+                    b.get("base_url"), b.get("target") or "",
+                    buttons.credentials_for(b))
+            except power_vendors.VendorError:
+                learned = None
+            if learned:
+                buttons.set_state(b["id"], learned)
+                b = {**b, "state": learned}
+                await state.broadcast_to_browsers({"type": "button_state",
+                                                   "button_id": b["id"],
+                                                   "state": learned})
+        await ws.send(json.dumps({"type": "buttons_saved", "button": b}))
+        # No button data in the broadcast: it reaches every browser, including
+        # clients without settings.manage, and webhook URLs can carry tokens.
+        await state.broadcast_to_browsers({"type": "buttons_changed"})
+        # A changed definition may retarget the switch: nothing pending survives.
+        state.publish("buttons_changed", data={"button_id": b["id"]})
+        return
+
+    if action == "detect_power_vendor":
+        creds = _power_credentials(msg)
+        try:
+            vendor = await loop.run_in_executor(None, power_vendors.detect,
+                                                msg.get("base_url"), creds)
+        except power_vendors.VendorError as e:
+            await ws.send(json.dumps({"type": "power_vendor", "vendor": None,
+                                      "base_url": msg.get("base_url"),
+                                      "error": str(e)}))
+            return
+        await ws.send(json.dumps({"type": "power_vendor", "vendor": vendor,
+                                  "base_url": msg.get("base_url")}))
+        return
+
+    if action == "list_power_targets":
+        try:
+            targets = await loop.run_in_executor(
+                None, power_vendors.list_targets, msg.get("vendor") or "",
+                msg.get("base_url"), _power_credentials(msg))
+        except power_vendors.VendorError as e:
+            await ws.send(json.dumps({"type": "power_targets", "targets": [],
+                                      "vendor": msg.get("vendor"),
+                                      "base_url": msg.get("base_url"),
+                                      "error": str(e)}))
+            return
+        await ws.send(json.dumps({"type": "power_targets", "targets": targets,
+                                  "vendor": msg.get("vendor"),
+                                  "base_url": msg.get("base_url")}))
+        return
+
+    if action == "test_power_button":
+        try:
+            state_ = await loop.run_in_executor(
+                None, power_vendors.read_state, msg.get("vendor") or "",
+                msg.get("base_url"), msg.get("target") or "", _power_credentials(msg))
+        except power_vendors.VendorError as e:
+            await ws.send(json.dumps({"type": "power_test", "state": None,
+                                      "vendor": msg.get("vendor"),
+                                      "target": msg.get("target"), "error": str(e)}))
+            return
+        await ws.send(json.dumps({"type": "power_test", "state": state_,
+                                  "vendor": msg.get("vendor"),
+                                  "target": msg.get("target")}))
+        return
+
+    if action == "cancel_auto_off":
+        cancelled = await power.cancel(msg.get("button_id") or "")
+        await ws.send(json.dumps({
+            "type": "info" if cancelled else "error",
+            "message": ("Automatic switch-off cancelled" if cancelled
+                        else "No automatic switch-off is pending"),
+        }))
+        return
+
+    if action == "convert_button":
+        b = buttons.get_button(msg.get("button_id") or "")
+        if not b:
+            await ws.send(json.dumps({"type": "error", "message": "Unknown button"}))
+            return
+        try:
+            converted = buttons.convert_to_home_assistant(b)
+        except ValueError as e:
+            await ws.send(json.dumps({"type": "error", "message": str(e)}))
+            return
+        await ws.send(json.dumps({"type": "buttons_saved", "button": converted}))
+        await state.broadcast_to_browsers({"type": "buttons_changed"})
+        return
+
+    if action == "delete_button":
+        removed = msg.get("button_id") or ""
+        buttons.remove_button(removed)
+        await ws.send(json.dumps({"type": "info", "message": "Button removed"}))
+        # No button data in the broadcast: it reaches every browser, including
+        # clients without settings.manage, and webhook URLs can carry tokens.
+        await state.broadcast_to_browsers({"type": "buttons_changed"})
+        state.publish("buttons_changed", data={"button_id": removed})
+        return
+
+    # run_button — a button has exactly one placement: the menu (fired without
+    # a printer) or one printer's card (fired with that printer).
+    b = buttons.get_button(msg.get("button_id") or "")
+    if not b:
+        await ws.send(json.dumps({"type": "error", "message": "Unknown button"}))
+        return
+    if printer_id:
+        printer = state.printers.get(printer_id)
+        if not printer or not _ws_can_see(ws, printer.id):
+            await ws.send(json.dumps({"type": "error", "message": "Printer not found"}))
+            return
+        if b.get("placement") is None:
+            await ws.send(json.dumps({"type": "error", "message": "This button is for the menu, not a printer"}))
+            return
+        if b["placement"] != printer_id:
+            await ws.send(json.dumps({"type": "error", "message": "This button is not for this printer"}))
+            return
+    elif b.get("placement") is not None:
+        await ws.send(json.dumps({"type": "error",
+                                  "message": "This button is for a printer, not the menu"}))
+        return
+    elif b.get("when") == "idle":
+        await ws.send(json.dumps({"type": "error",
+                                  "message": "This button needs a printer context to check the idle guard"}))
+        return
+    else:
+        printer = None
+    # A manual press is a deliberate action: power.py drops any pending auto-off.
+    state.publish("button_pressed", printer_id=printer_id or "", data={"button_id": b["id"]})
+    res = await loop.run_in_executor(None, buttons.fire_button, b, printer, _ws_user(ws))
+    await ws.send(json.dumps({"type": "button_result", "button_id": b["id"],
+                              "label": b.get("label"), **res}))
+    if res.get("state") is not None:
+        await state.broadcast_to_browsers({"type": "button_state",
+                                           "button_id": b["id"],
+                                           "state": res["state"]})
 
 
 async def handle_browser_message(ws, raw: str) -> None:
@@ -108,9 +389,15 @@ async def handle_browser_message(ws, raw: str) -> None:
     printer    = state.printers.get(printer_id)
     loop       = asyncio.get_running_loop()
 
+    need = ACTION_PERMISSIONS.get(action, DEFAULT_ACTION_PERMISSION)
+    if not _ws_has(ws, need):
+        await ws.send(json.dumps({"type": "error", "message": "You don't have permission to do that."}))
+        return
+
     if action == "list_printers":
         for p in state.printers.values():
-            await ws.send(json.dumps({"type": "printer_update", "printer": p.to_dict()}))
+            if _ws_can_see(ws, p.id):
+                await ws.send(json.dumps({"type": "printer_update", "printer": p.to_dict()}))
         return
 
     if action == "discover":
@@ -161,6 +448,7 @@ async def handle_browser_message(ws, raw: str) -> None:
             return
         pid = uuid.uuid4().hex
         pc = make_printer(printer_type, pid, ip, name, access_code=access_code)
+        pc.auto_light = bool(msg.get("auto_light")) and pc.supports_light
         state.printers[pid] = pc
         pc._task = asyncio.create_task(pc.start())
         await loop.run_in_executor(None, save_printers, state.printers)
@@ -171,8 +459,15 @@ async def handle_browser_message(ws, raw: str) -> None:
         p = state.printers.pop(printer_id, None)
         if p:
             p.stop()
+        # Its buttons go with it: a button placed on a removed printer would be
+        # invisible, un-fireable and still count against the caps.
+        orphans = [b["id"] for b in buttons.list_buttons() if b.get("placement") == printer_id]
+        for button_id in orphans:
+            buttons.remove_button(button_id)
         await loop.run_in_executor(None, save_printers, state.printers)
         await state.broadcast_to_browsers({"type": "printer_removed", "printer_id": printer_id})
+        if orphans:
+            await state.broadcast_to_browsers({"type": "buttons_changed"})
         return
 
     if action == "update_printer":
@@ -194,6 +489,8 @@ async def handle_browser_message(ws, raw: str) -> None:
         if new_code and new_code != p.access_code:
             p.access_code = new_code
             needs_reconnect = True
+        if "auto_light" in msg:
+            p.auto_light = bool(msg["auto_light"]) and p.supports_light
         if needs_reconnect:
             p.stop()
             p._task = asyncio.create_task(p.start())
@@ -205,106 +502,43 @@ async def handle_browser_message(ws, raw: str) -> None:
         pid      = printer_id
         tray_id  = msg.get("tray_id")
         spool_id = msg.get("spool_id")  # int or null
-        if pid is None or tray_id is None:
+        if pid is None or tray_id is None or not _ws_can_see(ws, pid):
             return
         key = str(tray_id)
-        if pid not in state.tray_map:
-            state.tray_map[pid] = {}
+        links = state.tray_map.setdefault(pid, {})
+        previous = links.get(key)
         if spool_id is None:
-            state.tray_map[pid].pop(key, None)
+            links.pop(key, None)
         else:
-            state.tray_map[pid][key] = spool_id
+            links[key] = spool_id
         await loop.run_in_executor(None, save_tray_map, state.tray_map)
         await state.broadcast_to_browsers({"type": "tray_map", "tray_map": state.tray_map})
+        # Tell the wired channels; spoolman rebuilds the join first, then the
+        # bridge republishes (works while the printer is offline). publish_now
+        # awaits them in subscription order, so the bridge sees the new join.
+        await state.publish_now("tray_map_changed", printer_id=pid)
         p = state.printers.get(pid)
         if p:
             loop.run_in_executor(None, p._update_filament_density)
             if spool_id is not None:
                 loop.run_in_executor(None, spoolman_set_location, spool_id, pid)
+        # The spool that just left this tray is no longer physically at this
+        # printer unless another tray here still links it.
+        if previous is not None and previous != spool_id and previous not in links.values():
+            loop.run_in_executor(None, spoolman_release, previous, pid)
         return
 
-    if not printer:
+    if action in ("list_buttons", "save_button", "delete_button", "run_button",
+                  "detect_power_vendor", "list_power_targets", "test_power_button",
+                  "convert_button", "cancel_auto_off"):
+        await _handle_button_action(ws, action, msg, printer_id, loop)
+        return
+
+    if not printer or not _ws_can_see(ws, printer.id):
         await ws.send(json.dumps({"type": "error", "message": "Printer not found"}))
         return
 
-    cmd_map = {
-        "pause":     (CMD_PAUSE,  {}),
-        "resume":    (CMD_RESUME, {}),
-        "stop":      (CMD_STOP,   {}),
-        "status":    (CMD_STATUS, {}),
-        "light_on":  (CMD_LIGHT, {"LightStatus": {"SecondLight": True,  "RgbLight": [0, 0, 0]}}),
-        "light_off": (CMD_LIGHT, {"LightStatus": {"SecondLight": False, "RgbLight": [0, 0, 0]}}),
-        "camera_on": (CMD_CAMERA, {"Enable": True}),
-    }
-
-    if action == "list_files":
-        ok = await printer.request_file_list()
-        if not ok:
-            await ws.send(json.dumps({"type": "error", "message": "Could not retrieve file list"}))
-        return
-
-    if action == "start_print":
-        filename = msg.get("filename", "").strip()
-        if not filename:
-            await ws.send(json.dumps({"type": "error", "message": "No filename specified"}))
-            return
-        if ".." in filename.replace("\\", "/").split("/"):
-            await ws.send(json.dumps({"type": "error", "message": "Invalid filename"}))
-            return
-        print_opts = msg.get("print_opts")
-        if not isinstance(print_opts, (dict, type(None))):
-            print_opts = None
-        ok = await printer.start_print_file(filename, print_opts=print_opts)
-        if not ok:
-            await ws.send(json.dumps({"type": "error", "message": "Could not start print"}))
-        return
-
-    if action == "delete_files":
-        files = msg.get("files", [])
-        if (isinstance(files, list) and len(files) <= 50
-                and all(isinstance(f, str) and f for f in files)):
-            await printer.send_cmd(CMD_DELETE_FILES, {"FileList": files})
-        return
-
-    if action == "delete_file":
-        filename = msg.get("filename", "").strip()
-        parts = filename.replace("\\", "/").split("/")
-        if not filename or ".." in parts:
-            await ws.send(json.dumps({"type": "error", "message": "Invalid filename"}))
-            return
-        if printer.printer_type == "cc2":
-            await printer.send_cmd(1047, {"filename": filename, "storage_media": "local"})
-        elif printer.printer_type == "prusa":
-            await printer.delete_file_prusa(filename)
-        elif printer.printer_type == "moonraker":
-            await printer.delete_file_moonraker(filename)
-        else:
-            await printer.send_cmd(CMD_DELETE_FILES, {"FileList": [filename]})
-        return
-
-    if action == "get_file_info":
-        filename = msg.get("filename", "").strip()
-        if filename and hasattr(printer, "fetch_file_info"):
-            asyncio.create_task(printer.fetch_file_info(filename))
-        return
-
-    if action == "set_speed":
-        speed = msg.get("speed")
-        if isinstance(speed, (int, float)) and 10 <= int(speed) <= 200:
-            if printer.printer_type == "cc2":
-                await printer.send_cmd(1031, {"speed": int(speed)})
-            else:
-                await printer.send_cmd(CMD_LIGHT, {"PrintSpeedPct": int(speed)})
-        return
-
-    if action in cmd_map:
-        cmd, data = cmd_map[action]
-        ok = await printer.send_cmd(cmd, data)
-        if not ok:
-            await ws.send(json.dumps({"type": "error", "message": "Printer not connected"}))
-        elif action in ("light_on", "light_off"):
-            _schedule_light_refresh(printer)
-        elif action in ("pause", "stop"):
-            # So state_reason attributes the resulting pause/stop to "spooler"
-            # rather than "printer"/"unknown" when it's observed shortly after.
-            printer.mark_spooler_command()
+    printer_actions.ACTOR.set(_ws_user(ws))
+    err = await _dispatch_printer_action(action, printer, msg)
+    if err:
+        await ws.send(json.dumps({"type": "error", "message": err}))

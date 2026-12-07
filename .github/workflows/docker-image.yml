@@ -4,16 +4,27 @@ on:
   push:
     branches: [ "main" ]
   pull_request:
-    branches: [ "main" ]
+
+permissions:
+  contents: read
 
 # The Compose stack uses host networking, so two deployments on this runner
 # cannot safely coexist. Queue rather than interrupt an in-progress deploy.
 concurrency:
-  group: compose-deploy-${{ github.repository }}
+  group: compose-deploy-${{ github.repository }}-${{ github.event_name == 'push' && 'main' || github.run_id }}
   cancel-in-progress: false
 
 jobs:
+  validate-compose:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Validate Compose configuration
+      run: docker compose config --quiet
+
   build:
+    if: github.event_name == 'push'
     runs-on: self-hosted
     env:
       # A stable name lets each run replace the stack deployed by the last one.
