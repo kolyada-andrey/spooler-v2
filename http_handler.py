@@ -3,39 +3,54 @@ HTTP request handler: static files + /api/ routes.
 """
 
 import asyncio
-import http.client
 import json
+import logging
 import ssl
 import socket
 import subprocess
-import tempfile
 import threading
 import time
 import urllib.parse
 import urllib.request
 import urllib.error
+from collections.abc import Callable
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 import os
 import state
 from auth import (
     AUTH_ENABLED, BCRYPT_AVAILABLE, SECURE_COOKIES, SESSION_COOKIE,
-    _auth_ok, _check_rate_limit, _create_session, _get_pw_hash, _get_username,
-    _has_password, _invalidate_session, _parse_sid, _reset_rate_limit, _save_auth,
+    _auth_ok, _check_rate_limit, _create_session, _invalidate_session,
+    _parse_sid, _reset_rate_limit, current_user, has_permission,
 )
-from backup import (
-    BACKUP_DIR, RestoreError, create_backup_zip, list_auto_backups, restore_from_zip,
-)
-from features import describe_all as describe_all_features, is_enabled, requires_feature, set_enabled
-from features import FeatureError
-from persistence import DATA_DIR, current_version, load_history, save_printers
-from push import (
-    WEBPUSH_AVAILABLE, add_subscription, get_public_key, has_subscriptions,
-    load_notif_settings, remove_subscription, save_notif_settings, send_push_all,
-)
-from spoolman import get_spoolman_db, get_spoolman_url, spoolman_auth_header, test_spoolman_connection
+import users
+from backup import list_auto_backups
+from features import describe_all as describe_all_features, is_enabled
+from persistence import DATA_DIR, current_version, load_history
+from push import WEBPUSH_AVAILABLE, get_public_key, load_notif_settings
+from spoolman import get_spoolman_db, get_spoolman_url, spoolman_ui_url
+import http_common
+from http_external import ExternalRoutesMixin
+from http_proxy import ProxyMixin
+from http_admin import AdminMixin
+from http_requests import RequestsMixin
 import config
+import control
+import idle_guard
+import auth
+import job_queue
+import me
+import persistence
+import push
+import user_channels
+import api_tokens
+import spaghetti
+import update_check
+import notifiers
+
+log = logging.getLogger(__name__)
 
 try:
     import bcrypt as _bcrypt
@@ -46,6 +61,9 @@ CERT_FILE = DATA_DIR / "cert.pem"
 KEY_FILE  = DATA_DIR / "key.pem"
 
 MAX_BODY = 100 * 1024 * 1024  # 100 MB
+EXTERNAL_MAX_BODY = 16 * 1024  # the external API only ever takes a few bytes of JSON
+_uploads_lock = threading.Lock()
+_uploads_active: set = set()  # printer ids with an upload in flight
 
 _current_version = current_version  # kept as a module-local alias; call sites unchanged
 
@@ -93,14 +111,14 @@ def ensure_ssl_cert() -> bool:
             check=True,
             capture_output=True,
         )
-        print(f"[SSL] Certificate generated (IP: {local_ip})")
+        log.info(f"[SSL] Certificate generated (IP: {local_ip})")
         return True
     except Exception as e:
-        print(f"[SSL] Could not generate certificate: {e}")
+        log.warning(f"[SSL] Could not generate certificate: {e}")
         return False
 
 
-class SPHandler(SimpleHTTPRequestHandler):
+class SPHandler(ExternalRoutesMixin, ProxyMixin, AdminMixin, RequestsMixin, SimpleHTTPRequestHandler):
     """Serve static files from ./public and handle /api/ calls."""
 
     def __init__(self, *args, **kwargs):
@@ -122,12 +140,81 @@ class SPHandler(SimpleHTTPRequestHandler):
             self.end_headers()
         return False
 
+    def _require(self, perm: str) -> bool:
+        """Authenticated AND the user's role grants `perm`. Sends 401 (not
+        logged in) or 403 (logged in, lacks the permission) and returns False
+        otherwise. When login is off, or a single open/admin session has no
+        bound identity, this is just the login check."""
+        if not self._check_auth():
+            return False
+        if has_permission(self, perm):
+            return True
+        self._json({"error": "forbidden", "need": perm}, 403)
+        return False
+
+    def _can_see_printer(self, printer_id: str) -> bool:
+        """Whether the signed-in user is allowed to see/act on this printer.
+        Login off or no bound identity (single-admin/tests) → yes."""
+        if not AUTH_ENABLED:
+            return True
+        user = current_user(self)
+        if not user:
+            return True
+        return users.can_see_printer(user, printer_id)
+
+    def _me_profile(self) -> dict:
+        """Everything the signed-in user's "Me" page shows (only their own data)."""
+        user = current_user(self)
+        ids = self._visible_printer_ids()
+        u = users.get_user(user) if user else None
+        roles = {r["name"]: r for r in users.list_roles()}
+        role = roles.get((u or {}).get("role", ""))
+        perms = users.permissions_for(user) if user else set(users.PERMISSION_KEYS)
+        own = push.user_event_choices(user) if user else None
+        if own is not None:
+            events_on = sum(1 for v in own.values() if v)
+        else:
+            events_on = sum(1 for v in push.load_notif_settings().values() if isinstance(v, dict) and v.get("enabled"))
+        visible = [{"id": pid, "name": p.name} for pid, p in state.printers.items() if pid in ids]
+        return me.profile(
+            user, role=role, permission_labels=dict(users.PERMISSIONS), permissions=perms,
+            printers=sorted(visible, key=lambda x: x["name"].lower()),
+            all_printers=len(visible) == len(state.printers),
+            jobs=job_queue.list_jobs(),
+            commands=control.read_log(ids, {pid: p.name for pid, p in state.printers.items()}, limit=200),
+            subs=list(push._push_subs), history=persistence.load_history(),
+            events_own=own is not None, events_on=events_on,
+            channels_on=len(user_channels.active(user)) if user else 0,
+            sessions=auth.user_session_count(user) if user else 0)
+
+    def _visible_printer_ids(self) -> set:
+        if not AUTH_ENABLED:
+            return set(state.printers)
+        user = current_user(self)
+        if not user:
+            return set(state.printers)
+        return users.visible_printer_ids(user, list(state.printers))
+
+    def _require_printer(self, printer_id: str) -> bool:
+        """Guard a per-printer endpoint; 403 (as 'not found' so hidden printers
+        stay invisible) when the user may not see it."""
+        if self._can_see_printer(printer_id):
+            return True
+        self._json({"error": "Printer not found"}, 404)
+        return False
+
     def _session_cookie(self, token: str, clear: bool = False) -> str:
         is_secure = SECURE_COOKIES or getattr(self.server, "_is_https", False)
         if clear:
-            value = f"{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+            value = f"{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
         else:
-            value = f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict"
+            # SameSite=Lax (not Strict) so an installed PWA keeps its session:
+            # Strict withholds the cookie on the PWA's cold-start navigation
+            # (icon tap), so "/" 302s to /login even though the session is still
+            # valid. Lax still blocks CSRF on cross-site POST/fetch. Max-Age
+            # matches the server-side SESSION_TTL so the cookie also survives the
+            # OS killing the app in the background.
+            value = f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={auth.SESSION_TTL}"
         if is_secure:
             value += "; Secure"
         return value
@@ -152,20 +239,13 @@ class SPHandler(SimpleHTTPRequestHandler):
         username = body.get("username", "")
         password = body.get("password", "")
 
-        ok = False
-        pw_hash = _get_pw_hash()
-        if AUTH_ENABLED and BCRYPT_AVAILABLE and _bcrypt and pw_hash and username == _get_username():
-            try:
-                ok = _bcrypt.checkpw(password.encode(), pw_hash.encode())
-            except Exception:
-                pass
-
+        ok = AUTH_ENABLED and users.authenticate(username, password)
         if not ok:
             self._json({"error": "Invalid credentials"}, 401)
             return
 
         _reset_rate_limit(ip)
-        token = _create_session()
+        token = _create_session(username)
         resp = json.dumps({"ok": True}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -185,7 +265,7 @@ class SPHandler(SimpleHTTPRequestHandler):
         self.wfile.write(b"{}")
 
     def _handle_setup(self):
-        if _has_password():
+        if users.any_users():
             self._json({"error": "Already configured"}, 403)
             return
         if not BCRYPT_AVAILABLE or not _bcrypt:
@@ -205,12 +285,14 @@ class SPHandler(SimpleHTTPRequestHandler):
             self._json({"error": "Password must be at least 8 characters"}, 400)
             return
         try:
-            pw_hash = _bcrypt.hashpw(password.encode(), _bcrypt.gensalt()).decode()
-            _save_auth(username, pw_hash)
+            users.create_user(username, password, users.ADMIN_ROLE)
+        except ValueError as e:
+            self._json({"error": str(e)}, 400)
+            return
         except Exception as e:
             self._json({"error": str(e)}, 500)
             return
-        token = _create_session()
+        token = _create_session(username)
         resp = json.dumps({"ok": True}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -218,7 +300,7 @@ class SPHandler(SimpleHTTPRequestHandler):
         self.send_header("Set-Cookie", self._session_cookie(token))
         self.end_headers()
         self.wfile.write(resp)
-        print(f"[Auth] Initial password set for user '{username}'")
+        log.info(f"[Auth] Initial password set for user '{username}'")
 
     def _handle_change_password(self):
         if not BCRYPT_AVAILABLE or not _bcrypt:
@@ -233,264 +315,65 @@ class SPHandler(SimpleHTTPRequestHandler):
         if len(password) < 8:
             self._json({"error": "Password must be at least 8 characters"}, 400)
             return
+        username = current_user(self)
+        if not username:
+            self._json({"error": "Not signed in"}, 401)
+            return
         try:
-            pw_hash = _bcrypt.hashpw(password.encode(), _bcrypt.gensalt()).decode()
-            from auth import _load_auth
-            auth_data = _load_auth()
-            username = auth_data.get("username", "admin")
-            _save_auth(username, pw_hash)
+            users.set_password(username, password)
+        except ValueError as e:
+            self._json({"error": str(e)}, 400)
+            return
         except Exception as e:
             self._json({"error": str(e)}, 500)
             return
+        # Anyone signed in with the old password elsewhere is signed out; this session stays.
+        auth.sign_out_other_sessions(username, _parse_sid(self.headers.get("Cookie", "")))
         self._json({"ok": True})
-        print(f"[Auth] Password changed for user '{username}'")
+        log.info(f"[Auth] Password changed for user '{username}'")
 
     # ── Camera proxy ──────────────────────────────────────────────────────────
 
-    @requires_feature("camera")
-    def _proxy_camera(self):
-        printer_id = urllib.parse.unquote(self.path[len("/api/camera/"):].split("?")[0])
-        p = state.printers.get(printer_id)
-        if not p or not p.camera_url:
-            self._json({"error": "Camera not available"}, 404)
-            return
-        conn = None
-        try:
-            parsed = urllib.parse.urlparse(p.camera_url)
-            path = parsed.path or "/"
-            if parsed.query:
-                path = f"{path}?{parsed.query}"
-            conn = http.client.HTTPConnection(parsed.hostname, parsed.port or 80, timeout=10)
-            conn.request("GET", path)
-            upstream = conn.getresponse()
-            if upstream.status != 200:
-                self._json({"error": f"camera returned {upstream.status}"}, 503)
-                return
-            try:
-                conn.sock.settimeout(None)  # no per-read timeout — stream runs indefinitely
-            except Exception:
-                pass
-            ct = upstream.getheader("Content-Type", "multipart/x-mixed-replace; boundary=frame")
-            self.send_response(200)
-            self.send_header("Content-Type", ct)
-            self.send_header("Cache-Control", "no-cache")
-            self.end_headers()
-            while True:
-                chunk = upstream.read(8192)
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-                self.wfile.flush()
-        except (ConnectionResetError, BrokenPipeError):
-            pass
-        except Exception:
-            pass
-        finally:
-            if conn:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+    # ── External API (other programs, API-key auth) ──────────────────────────
 
     # ── Thumbnail proxy ───────────────────────────────────────────────────────
     # CC1: http://{ip}:80/thumbnail/{bare_filename}  (no auth needed)
     # CC2: no accessible thumbnail endpoint — skipped client-side
 
-    @requires_feature("camera")
-    def _proxy_thumbnail(self):
-        rest = self.path[len("/api/thumbnail/"):]
-        parts = rest.split("/", 1)
-        if len(parts) != 2:
-            self._json({"error": "Bad request"}, 400)
-            return
-        printer_id = urllib.parse.unquote(parts[0])
-        bare_name  = urllib.parse.unquote(parts[1])
-        p = state.printers.get(printer_id)
-        if not p:
-            self._json({"error": "Printer not found"}, 404)
-            return
-
-        token = p.access_code or "123456"
-
-        # CC2 has no accessible thumbnail endpoint — caller should not request one
-        if p.printer_type == "cc2":
-            self._json({"error": "Thumbnail unavailable"}, 404)
-            return
-
-        # CC1: dedicated /thumbnail/{bare_filename} endpoint (no auth required)
-        conn = None
-        try:
-            path = f"/thumbnail/{urllib.parse.quote(bare_name)}"
-            conn = http.client.HTTPConnection(p.ip, 80, timeout=5)
-            conn.request("GET", path, headers={})
-            resp = conn.getresponse()
-            if state.DEBUG:
-                print(f"[thumb] {bare_name!r} → {resp.status}")
-            if resp.status == 200:
-                data = resp.read(2 * 1024 * 1024)
-                ct   = resp.getheader("Content-Type", "image/png")
-                self.send_response(200)
-                self.send_header("Content-Type", ct)
-                self.send_header("Content-Length", str(len(data)))
-                self.send_header("Cache-Control", "max-age=300")
-                self.end_headers()
-                self.wfile.write(data)
-                return
-        except Exception as e:
-            if state.DEBUG:
-                print(f"[thumb] exception for {bare_name!r}: {e}")
-        finally:
-            if conn:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-
-        self._json({"error": "Thumbnail unavailable"}, 404)
-
     # ── Spoolman proxy ────────────────────────────────────────────────────────
-
-    @requires_feature("spoolman")
-    def _proxy_spoolman(self, method: str, path: str, body: bytes | None):
-        if not path.startswith("/api/v1/"):
-            self._json({"error": "Invalid Spoolman path"}, 400)
-            return
-        try:
-            headers = spoolman_auth_header()
-            if body:
-                headers["Content-Type"] = "application/json"
-            req = urllib.request.Request(
-                f"{get_spoolman_url()}{path}",
-                data=body,
-                headers=headers,
-                method=method,
-            )
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                data   = resp.read()
-                status = resp.status
-            if not data:
-                self.send_response(status)
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.end_headers()
-            else:
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.end_headers()
-                self.wfile.write(data)
-        except urllib.error.HTTPError as e:
-            self._json({"error": str(e)}, e.code)
-        except Exception as e:
-            self._json({"error": f"Spoolman unreachable: {e}"}, 502)
-
-    @requires_feature("spoolman")
-    def _proxy_spoolman_ui(self, method: str, sm_path: str, body: bytes | None = None):
-        """Proxy Spoolman's own web UI through our server.
-
-        Rewrites absolute asset paths in HTML responses so they stay within our
-        /spoolman/ prefix (required because Spoolman uses paths like /assets/...).
-        """
-        try:
-            headers = spoolman_auth_header()
-            if body:
-                headers["Content-Type"] = "application/json"
-            req = urllib.request.Request(
-                f"{get_spoolman_url()}{sm_path}",
-                data=body,
-                headers=headers,
-                method=method,
-            )
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                data = resp.read()
-                status = resp.status
-                ct = resp.headers.get("Content-Type", "application/octet-stream")
-
-            # Rewrite absolute paths in HTML so assets load through our proxy
-            if "text/html" in ct:
-                html = data.decode("utf-8", errors="replace")
-                html = html.replace('src="/', 'src="/spoolman/')
-                html = html.replace("src='/", "src='/spoolman/")
-                html = html.replace('href="/', 'href="/spoolman/')
-                html = html.replace("href='/", "href='/spoolman/")
-                # Injected before Spoolman's own scripts to fix proxied-subpath issues:
-                # 1. Strip /spoolman from URL on load so React Router sees / and matches.
-                # 2. Click-intercept on href="/" forces reload via /spoolman/ (Home fix).
-                # 3. Patch fetch/XHR so API/asset requests route via /spoolman/.
-                # 4. MutationObserver fixes dynamically-rendered <img> src attrs.
-                # 5. Unregister SW + clear its caches (wrong scope, bypasses our patches).
-                # Note: Spoolman's WebSocket live-push connections are not proxied —
-                # they will fail silently; all page data still loads via HTTP polling.
-                _patch = (
-                    "<script>(function(){"
-                    # Strip /spoolman prefix from URL before React Router initialises
-                    "if(window.location.pathname.startsWith('/spoolman')){"
-                    "history.replaceState(null,'',"
-                    "window.location.pathname.slice('/spoolman'.length)||'/');"
-                    "}"
-                    # Intercept Home link clicks — reload via /spoolman/ so our script
-                    # re-runs and React Router sees / correctly.
-                    "document.addEventListener('click',function(e){"
-                    "var el=e.target&&e.target.closest('a');"
-                    "if(el&&(el.getAttribute('href')==='/'||el.pathname==='/')&&"
-                    "el.origin===location.origin){"
-                    "e.preventDefault();e.stopPropagation();"
-                    "window.location.replace('/spoolman/');}},true);"
-                    # Rewrite helper for fetch/XHR/img
-                    "function _rw(u){return(typeof u==='string'&&u.startsWith('/')&&"
-                    "!u.startsWith('/spoolman')&&!u.startsWith('/api/')&&!u.startsWith('/ws'))"
-                    "?'/spoolman'+u:u;}"
-                    # Patch fetch
-                    "var _f=window.fetch;"
-                    "window.fetch=function(u,o){return _f.call(this,_rw(u),o);};"
-                    # Patch XHR
-                    "var _o=XMLHttpRequest.prototype.open;"
-                    "XMLHttpRequest.prototype.open=function(m,u){"
-                    "arguments[1]=_rw(u);return _o.apply(this,arguments);};"
-                    # MutationObserver for dynamically-rendered <img>/<link> elements
-                    "var _mo=new MutationObserver(function(ms){"
-                    "ms.forEach(function(m){m.addedNodes.forEach(function(n){"
-                    "if(n.nodeType!==1)return;"
-                    "var els=[n].concat(Array.from(n.querySelectorAll('img,link')));"
-                    "els.forEach(function(el){"
-                    "var s=el.getAttribute('src');if(s&&el.tagName==='IMG')el.src=_rw(s);"
-                    "var h=el.getAttribute('href');if(h&&el.tagName==='LINK')el.href=_rw(h);"
-                    "});});});});"
-                    "_mo.observe(document,{childList:true,subtree:true});"
-                    # Unregister SW and clear its caches so stale SW doesn't intercept
-                    "if('serviceWorker'in navigator){"
-                    "navigator.serviceWorker.getRegistrations&&"
-                    "navigator.serviceWorker.getRegistrations().then(function(rs){"
-                    "rs.forEach(function(r){r.unregister();});});"
-                    "'caches'in window&&caches.keys().then(function(ns){"
-                    "ns.forEach(function(n){caches.delete(n);});});"
-                    "navigator.serviceWorker.register=function(){"
-                    "return Promise.resolve({scope:'/'});};"
-                    "}"
-                    "})();</script>"
-                )
-                html = html.replace("</head>", _patch + "</head>", 1)
-                data = html.encode("utf-8")
-                ct = "text/html; charset=utf-8"
-
-            self.send_response(status)
-            self.send_header("Content-Type", ct)
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-        except urllib.error.HTTPError as e:
-            body_err = e.read()
-            self.send_response(e.code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body_err)))
-            self.end_headers()
-            self.wfile.write(body_err)
-        except Exception as e:
-            self._json({"error": f"Spoolman unreachable: {e}"}, 502)
 
     # ── HTTP verbs ────────────────────────────────────────────────────────────
 
     def do_GET(self):
+        if self.path.startswith("/api/external/"):
+            self._handle_external("GET")
+            return
+        if self.path.startswith("/octoprint/"):       # a slicer, with its own API key (slicer_upload.py)
+            self._handle_octoprint("GET")
+            return
+        # Print requests from outside: the request page and one request by its token (http_requests.py)
+        if self.path.split("?")[0] in ("/ask", "/ask.html"):
+            self._handle_ask_page()
+            return
+        if self.path.startswith("/api/public/requests/"):
+            self._handle_public_request()
+            return
+        # Camera endpoints sit above the session gate: they carry their own
+        # guards — per-user visibility (with the session check the global gate
+        # would have done). The snapshot URL is the LIVE CAMERA STILL (it
+        # carries a printer id, which the print-history handler could never
+        # serve); the signed-in browser keeps using it for print-history
+        # pictures. Home Assistant gets the camera through MQTT instead.
+        if self.path.startswith("/api/snapshot/"):
+            pid = urllib.parse.unquote(self.path[len("/api/snapshot/"):].split("?")[0])
+            if self._check_auth() and self._require_printer(pid):
+                self._handle_snapshot()
+            return
+        if self.path.startswith("/api/camera/"):
+            pid = urllib.parse.unquote(self.path[len("/api/camera/"):].split("?")[0])
+            if self._check_auth() and self._require_printer(pid):
+                self._proxy_camera()
+            return
         # Auth-exempt routes
         if self.path == "/cert.pem":
             data = CERT_FILE.read_bytes() if CERT_FILE.exists() else b""
@@ -529,32 +412,20 @@ class SPHandler(SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        # Spoolman — either proxy through our server or redirect directly to it
-        if self.path in ("/spoolman", "/spoolman/"):
-            if proxy_spoolman_enabled():
-                if self.path == "/spoolman":
-                    self.send_response(302)
-                    self.send_header("Location", "/spoolman/")
-                    self.end_headers()
-                else:
-                    self._proxy_spoolman_ui("GET", "/")
-            else:
-                self.send_response(302)
-                self.send_header("Location", get_spoolman_url() + "/")
-                self.end_headers()
-            return
-        if proxy_spoolman_enabled() and self.path.startswith("/spoolman/"):
-            sm_path = self.path[len("/spoolman"):]
-            self._proxy_spoolman_ui("GET", sm_path or "/")
-            return
-        # Spoolman's own JS calls /api/v1/ directly — only proxy when enabled
-        if proxy_spoolman_enabled() and self.path.startswith("/api/v1/"):
-            self._proxy_spoolman_ui("GET", self.path)
-            return
         if self.path == "/api/auth-status":
-            resp = {"setup_required": not _has_password()}
+            resp: dict[str, object] = {"setup_required": not users.any_users()}
             if _auth_ok(self):
-                resp["spoolman_url"] = "/spoolman/" if proxy_spoolman_enabled() else get_spoolman_url() + "/"
+                resp["spoolman_url"] = spoolman_ui_url()
+                user = current_user(self)
+                resp["user"] = user
+                if AUTH_ENABLED and user:
+                    resp["permissions"] = sorted(users.permissions_for(user))
+                    u = users.get_user(user)
+                    resp["role"] = u["role"] if u else ""
+                else:
+                    # login off, or a single open/admin session with no bound identity
+                    resp["permissions"] = list(users.PERMISSION_KEYS)
+                    resp["role"] = users.ADMIN_ROLE
             self._json(resp)
             return
 
@@ -579,6 +450,21 @@ class SPHandler(SimpleHTTPRequestHandler):
             })
             return
 
+        if self.path.startswith("/api/spaghetti-image/"):
+            # One-time address for the detector container, which has no session. The random
+            # address is the credential: it works once, for a few seconds, for one picture.
+            jpeg = spaghetti.take_image(self.path.split("?")[0].rsplit("/", 1)[1])
+            if jpeg is None:
+                self._json({"error": "Not found"}, 404)
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(jpeg)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(jpeg)
+            return
+
         if self.path == "/api/push-public-key":
             # Public key is safe to expose without auth — it's literally a public key.
             # Service workers need it to renew expired subscriptions without a session cookie.
@@ -600,22 +486,102 @@ class SPHandler(SimpleHTTPRequestHandler):
         if not self._check_auth():
             return
 
-        if self.path == "/api/features":
+        # Spoolman — either proxy through our server or redirect directly to it.
+        # After the login check: Spoolman has no login of its own, so through the
+        # proxy it is only as private as Spooler is.
+        if self.path in ("/spoolman", "/spoolman/"):
+            if proxy_spoolman_enabled():
+                if self.path == "/spoolman":
+                    self.send_response(302)
+                    self.send_header("Location", "/spoolman/")
+                    self.end_headers()
+                else:
+                    self._proxy_spoolman_ui("GET", "/")
+            else:
+                self.send_response(302)
+                self.send_header("Location", get_spoolman_url() + "/")
+                self.end_headers()
+            return
+        if proxy_spoolman_enabled() and self.path.startswith("/spoolman/"):
+            sm_path = self.path[len("/spoolman"):]
+            self._proxy_spoolman_ui("GET", sm_path or "/")
+            return
+        # Spoolman's own JS calls /api/v1/ directly — only proxy when enabled
+        if proxy_spoolman_enabled() and self.path.startswith("/api/v1/"):
+            self._proxy_spoolman_ui("GET", self.path)
+            return
+
+        if self.path == "/api/my-notifications":
+            self._handle_my_notifications_get()
+        elif self.path.split("?")[0] == "/api/control/log":
+            # Advanced-control command log, for one printer (?printer=<id>) or all the user can see.
+            if self._require("printer.advanced"):
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                ids = self._visible_printer_ids()
+                want_list = q.get("printer") or []
+                want = want_list[0] if want_list else None
+                if want:
+                    ids = ids & {want}
+                names = {pid: p.name for pid, p in state.printers.items()}
+                self._json(control.read_log(ids, names))
+        elif self.path == "/api/me":
+            self._json(self._me_profile())
+        elif self.path == "/api/control/idle-guard":
+            # Idle guard setting and, per visible printer, seconds until its heaters turn off.
+            if self._require("printer.advanced"):
+                self._json({"minutes": idle_guard.minutes(),
+                            "can_edit": has_permission(self, "settings.manage"),
+                            "printers": {pid: idle_guard.seconds_left(pid) for pid in self._visible_printer_ids()}})
+        elif self.path == "/api/my-channels":
+            self._handle_my_channels_get()
+        elif self.path == "/api/features":
             self._json(describe_all_features())
+        elif self.path.split("?")[0] == "/api/diagnostics":
+            self._handle_diagnostics()
         elif self.path == "/api/integrations":
-            self._json({
-                "fields": config.describe_all(),
-                "tests": {"spoolman": config.last_test_result("spoolman")},
-                "server_settings": _server_settings_readonly(),
-            })
-        elif self.path.startswith("/api/camera/"):
-            self._proxy_camera()
+            if self._require("settings.manage"):
+                self._json({
+                    "fields": config.describe_all(),
+                    "tests": {k: config.last_test_result(k) for k in ("spoolman", "spaghetti", *notifiers.CHANNELS)},
+                    "server_settings": _server_settings_readonly(),
+                })
+        elif self.path == "/api/update-status":
+            self._json({"update": update_check.status()})
+        elif self.path == "/api/api-tokens":
+            if self._require("apitokens.manage"):
+                self._json({"tokens": api_tokens.list_tokens(), "max": api_tokens.MAX_TOKENS})
+        elif self.path == "/api/users":
+            if self._require("users.manage"):
+                self._handle_users_list()
+        elif self.path == "/api/roles":
+            if self._require("users.manage"):
+                self._handle_roles_list()
+        elif self.path == "/api/spoolman-ledger":
+            self._handle_ledger_list()
+        elif self.path == "/api/service":
+            self._handle_service_get()
+        elif self.path == "/api/security-status":
+            import auth
+            self._json({"auth_enabled": bool(auth.AUTH_ENABLED)})
+        elif self.path.split("?")[0] == "/api/stats":
+            self._handle_stats()
+        elif self.path.split("?")[0] == "/api/history.csv":
+            self._handle_history_csv()
         elif self.path.startswith("/api/thumbnail/"):
             self._proxy_thumbnail()
         elif self.path == "/api/printers":
-            self._json([p.to_dict() for p in state.printers.values()])
+            visible = self._visible_printer_ids()
+            self._json([p.to_dict() for p in state.printers.values() if p.id in visible])
         elif self.path == "/api/history":
             self._json(load_history())
+        elif self.path == "/api/queue":
+            self._handle_queue_list()
+        elif self.path.startswith("/api/queue/") and self.path.split("?")[0].endswith("/thumbnail"):
+            self._handle_queue_thumbnail()
+        elif self.path == "/api/requests":
+            self._handle_requests_list()
+        elif self.path.startswith("/api/requests/") and "/files/" in self.path:
+            self._handle_requests_file_get()
         elif self.path.startswith("/api/lookup-ean"):
             if not is_enabled("spoolman"):
                 self._json({"error": "feature_disabled", "feature": "spoolman"}, 403)
@@ -647,14 +613,19 @@ class SPHandler(SimpleHTTPRequestHandler):
             materials = [{"name": m, "density": mat_map[m]} for m in sorted(mat_map)]
             self._json({"brands": brands, "materials": materials})
         elif self.path == "/api/backup" or self.path.startswith("/api/backup?"):
-            self._handle_backup_download()
+            # A backup holds printer access codes, password hashes and the push key.
+            if self._require("backup.manage"):
+                self._handle_backup_download()
         elif self.path == "/api/backups":
+            if not self._require("backup.manage"):
+                return
             if not is_enabled("backup"):
                 self._json({"error": "feature_disabled", "feature": "backup"}, 403)
                 return
             self._json(list_auto_backups())
         elif self.path.startswith("/api/backups/"):
-            self._handle_backup_file_download()
+            if self._require("backup.manage"):
+                self._handle_backup_file_download()
         elif self.path.startswith("/api/spoolman"):
             self._proxy_spoolman("GET", self.path[len("/api/spoolman"):], None)
         elif (
@@ -665,10 +636,23 @@ class SPHandler(SimpleHTTPRequestHandler):
         ):
             # Spoolman SPA sub-route (e.g. /spools after client-side navigation + refresh)
             self._proxy_spoolman_ui("GET", "/")
+        elif self.path.split("?")[0] in ("/", "/index.html"):
+            # index.html itself must never be cached: it's the only thing that
+            # names which ?v= of each script/stylesheet to load, so a stale
+            # cached copy of it keeps a browser/PWA on old JS forever even
+            # after every versioned asset underneath has already updated.
+            index_file = Path(__file__).parent / "public" / "index.html"
+            data = index_file.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(data)
         else:
-            # Root/directory paths fall through to index.html via super().
-            # Static assets not in public/ are proxied to Spoolman when enabled
-            # (handles favicon, kofi logo, etc. rendered without /spoolman/ prefix).
+            # Other root/directory paths fall through via super(). Static assets
+            # not in public/ are proxied to Spoolman when enabled (handles
+            # favicon, kofi logo, etc. rendered without /spoolman/ prefix).
             path_part = self.path.lstrip("/").split("?")[0] or "index.html"
             local = Path(__file__).parent / "public" / path_part
             if local.is_file():
@@ -679,13 +663,38 @@ class SPHandler(SimpleHTTPRequestHandler):
                 super().do_GET()
 
     def do_PATCH(self):
+        if self.path.startswith("/api/external/"):
+            self._handle_external("PATCH")
+            return
         if not self._check_auth():
             return
         if self.path == "/api/features":
-            self._handle_patch_features()
+            if self._require("settings.manage"):
+                self._handle_patch_features()
             return
         if self.path == "/api/integrations":
-            self._handle_patch_integrations()
+            if self._require("settings.manage"):
+                self._handle_patch_integrations()
+            return
+        if self.path == "/api/my-channels":
+            self._handle_my_channels_update()
+            return
+        if self.path.startswith("/api/users/"):
+            if self._require("users.manage"):
+                self._handle_users_update(urllib.parse.unquote(self.path[len("/api/users/"):]))
+            return
+        if self.path.startswith("/api/roles/"):
+            if self._require("users.manage"):
+                self._handle_roles_update(urllib.parse.unquote(self.path[len("/api/roles/"):]))
+            return
+        if self.path.startswith("/api/history/"):
+            self._handle_history_update()
+            return
+        if self.path.startswith("/api/queue/"):
+            self._handle_queue_update()
+            return
+        if self.path.startswith("/api/requests/"):
+            self._handle_requests_update()
             return
         if proxy_spoolman_enabled() and self.path.startswith("/api/v1/"):
             self._proxy_spoolman_ui("PATCH", self.path, self._read_body())
@@ -698,6 +707,47 @@ class SPHandler(SimpleHTTPRequestHandler):
     def do_DELETE(self):
         if not self._check_auth():
             return
+        if self.path.startswith("/api/me/devices/"):
+            # Remove one of the signed-in user's own push devices.
+            dev = self.path.rsplit("/", 1)[-1]
+            user = current_user(self)
+            before = len(push._push_subs)
+            push._push_subs[:] = [x for x in push._push_subs
+                                  if not (x.get("owner", "") == user and me.device_id(x.get("endpoint", "")) == dev)]
+            if len(push._push_subs) == before:
+                self._json({"error": "No such device"}, 404)
+                return
+            push._save_subs()
+            self._json({"ok": True})
+            return
+        if self.path.startswith("/api/spoolman-ledger/"):
+            if self._require("filament.manage"):
+                self._handle_ledger_action("discard")
+            return
+        if self.path.startswith("/api/service/"):
+            if self._require("maintenance"):
+                self._handle_service_delete()
+            return
+        if self.path.startswith("/api/queue/"):
+            self._handle_queue_delete()
+            return
+        if self.path.startswith("/api/requests/"):
+            self._handle_requests_delete()
+            return
+        if self.path.startswith("/api/users/"):
+            if self._require("users.manage"):
+                self._handle_users_delete(urllib.parse.unquote(self.path[len("/api/users/"):]))
+            return
+        if self.path.startswith("/api/roles/"):
+            if self._require("users.manage"):
+                self._handle_roles_delete(urllib.parse.unquote(self.path[len("/api/roles/"):]))
+            return
+        if self.path.startswith("/api/api-tokens/"):
+            if not self._require("apitokens.manage"):
+                return
+            ok = api_tokens.revoke(urllib.parse.unquote(self.path[len("/api/api-tokens/"):]))
+            self._json({"ok": True} if ok else {"error": "No such key"}, 200 if ok else 404)
+            return
         if proxy_spoolman_enabled() and self.path.startswith("/api/v1/"):
             self._proxy_spoolman_ui("DELETE", self.path)
             return
@@ -707,6 +757,12 @@ class SPHandler(SimpleHTTPRequestHandler):
             self._json({"error": "Not found"}, 404)
 
     def do_POST(self):
+        if self.path.startswith("/octoprint/"):       # a slicer, with its own API key (slicer_upload.py)
+            self._handle_octoprint("POST")
+            return
+        if self.path.startswith("/api/external/"):
+            self._handle_external("POST")
+            return
         # Auth-exempt
         if self.path == "/api/login":
             self._handle_login()
@@ -723,26 +779,86 @@ class SPHandler(SimpleHTTPRequestHandler):
 
         if self.path == "/api/change-password":
             self._handle_change_password()
+        elif self.path == "/api/users":
+            if self._require("users.manage"):
+                self._handle_users_create()
+        elif self.path == "/api/roles":
+            if self._require("users.manage"):
+                self._handle_roles_create()
+        elif self.path == "/api/me/sign-out-others":
+            user = current_user(self)
+            if not user:
+                self._json({"error": "Not signed in"}, 400)
+                return
+            n = auth.sign_out_other_sessions(user, auth._parse_sid(self.headers.get("Cookie", "")))
+            self._json({"ok": True, "signed_out": n})
         elif self.path == "/api/push-subscribe":
             self._handle_push_subscribe()
         elif self.path == "/api/push-unsubscribe":
             self._handle_push_unsubscribe()
         elif self.path == "/api/notification-settings":
-            self._handle_notif_settings()
+            # The shared settings (thresholds, photos, shared channels' events).
+            if self._require("settings.manage"):
+                self._handle_notif_settings()
+        elif self.path == "/api/my-notifications":
+            self._handle_my_notifications_set()
+        elif self.path.startswith("/api/my-channels/") and self.path.endswith("/test") \
+                and self.path.split("/")[3] in notifiers.USER_CHANNELS:
+            self._handle_my_channel_test(self.path.split("/")[3])
         elif self.path == "/api/push-test":
             self._handle_push_test()
+        elif self.path in ("/api/service/tasks", "/api/service/log", "/api/service/hours"):
+            if self._require("maintenance"):
+                self._handle_service_post(self.path.rsplit("/", 1)[1])
+        elif self.path == "/api/api-tokens":
+            if self._require("apitokens.manage"):
+                self._handle_create_api_token()
+        elif self.path.startswith("/api/spoolman-ledger/") and self.path.endswith("/retry"):
+            if self._require("filament.manage"):
+                self._handle_ledger_action("retry")
         elif self.path == "/api/import-filaments":
-            self._handle_import_filaments()
+            if self._require("filament.manage"):
+                self._handle_import_filaments()
         elif self.path == "/api/integrations/spoolman/test":
-            self._handle_test_spoolman()
+            if self._require("settings.manage"):
+                self._handle_test_spoolman()
+        elif self.path == "/api/integrations/spaghetti/test":
+            if self._require("settings.manage"):
+                self._handle_test_spaghetti()
+        elif self.path == "/api/update-skip":
+            self._handle_update_skip()
+        elif self.path == "/api/dataset/label":
+            self._handle_dataset_label()
+        elif self.path.startswith("/api/integrations/") and self.path.endswith("/test") \
+                and self.path.split("/")[3] in notifiers.CHANNELS:
+            if self._require("settings.manage"):
+                self._handle_test_notifier(self.path.split("/")[3])
         elif self.path == "/api/restore":
-            self._handle_restore()
-        elif self.path.startswith("/api/v1/"):
+            if self._require("backup.manage"):
+                self._handle_restore()
+        elif proxy_spoolman_enabled() and self.path.startswith("/api/v1/"):
             self._proxy_spoolman_ui("POST", self.path, self._read_body())
         elif self.path.startswith("/api/spoolman"):
             self._proxy_spoolman("POST", self.path[len("/api/spoolman"):], self._read_body())
         elif self.path.startswith("/api/upload/"):
-            self._handle_upload()
+            if self._require("print.start"):
+                self._handle_upload()
+        elif self.path.split("?")[0] == "/api/queue/upload":     # the file's name and requirements come in the query
+            if self._require("print.queue"):
+                self._handle_queue_upload()
+        elif self.path == "/api/queue/from-printer":
+            if self._require("print.queue"):
+                self._handle_queue_from_printer()
+        elif self.path.startswith("/api/queue/") and self.path.endswith("/again"):
+            if self._require("print.queue"):
+                self._handle_queue_again()
+        elif self.path.startswith("/api/queue/") and self.path.endswith("/confirm"):
+            if self._require("print.start"):
+                self._handle_queue_confirm()
+        elif self.path == "/api/requests":
+            self._handle_requests_create()
+        elif self.path.startswith("/api/requests/") and self.path.split("?")[0].endswith("/files"):
+            self._handle_requests_file_upload()
         else:
             self._json({"error": "Not found"}, 404)
 
@@ -750,321 +866,27 @@ class SPHandler(SimpleHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
         self.end_headers()
 
     # ── Complex POST handlers ─────────────────────────────────────────────────
 
-    @requires_feature("notify_webpush")
-    def _handle_push_subscribe(self):
-        try:
-            sub = json.loads(self._read_body() or b"{}")
-        except Exception:
-            self._json({"error": "Bad request"}, 400)
-            return
-        endpoint = sub.get("endpoint", "")
-        if not endpoint:
-            self._json({"error": "Missing endpoint"}, 400)
-            return
-        add_subscription(sub)
-        self._json({"ok": True})
-
-    @requires_feature("notify_webpush")
-    def _handle_push_unsubscribe(self):
-        try:
-            body = json.loads(self._read_body() or b"{}")
-        except Exception:
-            self._json({"error": "Bad request"}, 400)
-            return
-        remove_subscription(body.get("endpoint", ""))
-        self._json({"ok": True})
-
-    @requires_feature("notifications")
-    def _handle_notif_settings(self):
-        try:
-            s = json.loads(self._read_body() or b"{}")
-        except Exception:
-            self._json({"error": "Bad request"}, 400)
-            return
-        save_notif_settings(s)
-        self._json({"ok": True})
-
-    @requires_feature("notify_webpush")
-    def _handle_push_test(self):
-        self._read_body()
-        if not WEBPUSH_AVAILABLE:
-            self._json({"error": "Web Push not available on server"}, 503)
-            return
-        if not has_subscriptions():
-            self._json({"error": "No push subscriptions registered"}, 400)
-            return
-        send_push_all("Spooler — Test notification", "Push notifications are working!")
-        self._json({"ok": True})
-
-    @requires_feature("spoolman")
-    def _handle_import_filaments(self):
-        try:
-            req_body = json.loads(self._read_body() or b"{}")
-        except Exception:
-            self._json({"error": "Bad request"}, 400)
-            return
-        brand = req_body.get("brand", "").strip()
-        if not brand:
-            self._json({"error": "brand required"}, 400)
-            return
-        db      = get_spoolman_db()
-        entries = [f for f in db if f.get("manufacturer", "").lower() == brand.lower()]
-        if not entries:
-            self._json({"error": f"No filaments found for '{brand}'"}, 404)
-            return
-        try:
-            vurl = f"{get_spoolman_url()}/api/v1/vendor?name={urllib.parse.quote(brand)}"
-            with urllib.request.urlopen(vurl, timeout=5) as r:
-                vendors = json.loads(r.read())
-            if vendors:
-                vendor_id = vendors[0]["id"]
-            else:
-                vreq = urllib.request.Request(
-                    f"{get_spoolman_url()}/api/v1/vendor",
-                    data=json.dumps({"name": brand}).encode(),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(vreq, timeout=5) as r:
-                    vendor_id = json.loads(r.read())["id"]
-        except Exception as e:
-            self._json({"error": f"Vendor error: {e}"}, 500)
-            return
-        try:
-            with urllib.request.urlopen(
-                f"{get_spoolman_url()}/api/v1/filament?limit=10000", timeout=5
-            ) as r:
-                existing = {f["article_number"] for f in json.loads(r.read()) if f.get("article_number")}
-        except Exception:
-            existing = set()
-        created = skipped = 0
-        for f in entries:
-            article = f.get("id", "")
-            if article and article in existing:
-                skipped += 1
-                continue
-            body: dict = {
-                "vendor_id": vendor_id,
-                "material":  f.get("material", ""),
-                "density":   f.get("density")  or 1.24,
-                "diameter":  f.get("diameter") or 1.75,
-                "weight":    f.get("weight")   or 1000,
-            }
-            if f.get("name"):          body["name"]                  = f["name"]
-            if f.get("spool_weight"):  body["spool_weight"]           = f["spool_weight"]
-            if f.get("color_hex"):     body["color_hex"]              = f["color_hex"].lstrip("#")
-            if f.get("extruder_temp"): body["settings_extruder_temp"] = f["extruder_temp"]
-            if f.get("bed_temp"):      body["settings_bed_temp"]      = f["bed_temp"]
-            if article:                body["article_number"]         = article
-            try:
-                freq = urllib.request.Request(
-                    f"{get_spoolman_url()}/api/v1/filament",
-                    data=json.dumps(body).encode(),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(freq, timeout=5) as r:
-                    r.read()
-                created += 1
-            except Exception:
-                skipped += 1
-        print(f"[Import] {brand}: {created} created, {skipped} skipped")
-        self._json({"brand": brand, "created": created, "skipped": skipped, "total": len(entries)})
-
-    def _handle_upload(self):
-        printer_id = urllib.parse.unquote(self.path[len("/api/upload/"):])
-        printer    = state.printers.get(printer_id)
-        if not printer:
-            self._json({"error": "Printer not found"}, 404)
-            return
-        ct = self.headers.get("Content-Type", "")
-        if not ct.startswith("multipart/form-data"):
-            self._json({"error": "Expected multipart/form-data"}, 400)
-            return
-        body = self._read_body()
-        try:
-            req = urllib.request.Request(
-                f"http://{printer.ip}/uploadFile/upload",
-                data=body,
-                headers={"Content-Type": ct},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                result = resp.read()
-            self._json({"ok": True, "response": result.decode("utf-8", errors="replace")})
-        except Exception as e:
-            self._json({"error": str(e)}, 500)
-
     # ── Backup / restore ─────────────────────────────────────────────────────
-
-    @requires_feature("backup")
-    def _handle_backup_download(self):
-        qs = urllib.parse.urlparse(self.path).query
-        params = urllib.parse.parse_qs(qs)
-        include_secrets = params.get("include_secrets", ["0"])[0].lower() in ("1", "true", "yes")
-        tmp_fd, tmp_name = tempfile.mkstemp(suffix=".zip")
-        os.close(tmp_fd)
-        try:
-            manifest = create_backup_zip(Path(tmp_name), include_secrets=include_secrets)
-            data = Path(tmp_name).read_bytes()
-        except Exception as e:
-            self._json({"error": f"Backup failed: {e}"}, 500)
-            return
-        finally:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-        date = time.strftime("%Y-%m-%d")
-        filename = f"spooler-backup-{manifest['spooler_version']}-{date}.zip"
-        self.send_response(200)
-        self.send_header("Content-Type", "application/zip")
-        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
-
-    @requires_feature("backup")
-    def _handle_backup_file_download(self):
-        # Only ever resolve by exact match against what list_auto_backups()
-        # itself already reports -- the requested name is never joined onto
-        # a filesystem path, so a "../.." in it just fails to match anything.
-        name = urllib.parse.unquote(self.path[len("/api/backups/"):].split("?")[0])
-        if name not in {b["name"] for b in list_auto_backups()}:
-            self._json({"error": "Not found"}, 404)
-            return
-        data = (BACKUP_DIR / name).read_bytes()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/zip")
-        self.send_header("Content-Disposition", f'attachment; filename="{name}"')
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
-
-    @requires_feature("backup")
-    def _handle_restore(self):
-        content_length = int(self.headers.get("Content-Length", 0))
-        if content_length == 0:
-            self._json({"error": "No file uploaded"}, 400)
-            return
-        body = self._read_body()
-        if body is None:
-            return  # _read_body() already sent a 413 if the body was too large
-        tmp_fd, tmp_name = tempfile.mkstemp(suffix=".zip")
-        try:
-            with os.fdopen(tmp_fd, "wb") as f:
-                f.write(body)
-            manifest = restore_from_zip(Path(tmp_name))
-        except RestoreError as e:
-            self._json({"error": str(e)}, 400)
-            return
-        except Exception as e:
-            self._json({"error": f"Restore failed: {e}"}, 500)
-            return
-        finally:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-        self._json({
-            "ok": True,
-            "manifest": manifest,
-            "message": "Restored. Spooler is restarting — reload this page in a few seconds.",
-        })
-        # In-memory state (loaded printer connections and their live asyncio
-        # tasks, the cached VAPID key, auth sessions) can't be safely swapped
-        # out from under a running process -- a controlled restart is the
-        # robust way to pick up the restored files everywhere. Delayed so the
-        # response above actually reaches the client first. Docker's
-        # restart: unless-stopped brings the container back automatically;
-        # outside Docker the process needs restarting by hand.
-        threading.Timer(1.0, lambda: os._exit(0)).start()
 
     # ── Feature flags ─────────────────────────────────────────────────────────
 
-    def _handle_patch_features(self):
-        try:
-            body = json.loads(self._read_body() or b"{}")
-        except Exception:
-            self._json({"error": "Bad request"}, 400)
-            return
-        key = body.get("key")
-        enabled = body.get("enabled")
-        if not isinstance(key, str) or not isinstance(enabled, bool):
-            self._json({"error": "Expected {\"key\": str, \"enabled\": bool}"}, 400)
-            return
-        try:
-            cascaded = set_enabled(key, enabled)
-        except FeatureError as e:
-            self._json({"error": str(e)}, 400)
-            return
-        features = describe_all_features()
-        self._json({"ok": True, "features": features, "cascaded": cascaded})
-        # Broadcasting runs on the asyncio loop, this handler runs on its own
-        # HTTP request thread -- _ws_loop is the same loop reference the combo
-        # WebSocket adopter below already uses to bridge threads safely.
-        if _ws_loop is not None:
-            asyncio.run_coroutine_threadsafe(
-                state.broadcast_to_browsers({"type": "features_changed", "features": features}),
-                _ws_loop,
-            )
-
     # ── Integrations config ──────────────────────────────────────────────────
-
-    def _handle_patch_integrations(self):
-        try:
-            body = json.loads(self._read_body() or b"{}")
-        except Exception:
-            self._json({"error": "Bad request"}, 400)
-            return
-        values = body.get("values", {})
-        clear_keys = body.get("clear", [])
-        if not isinstance(values, dict) or not isinstance(clear_keys, list):
-            self._json({"error": 'Expected {"values": {...}, "clear": [...]}'}, 400)
-            return
-
-        errors = {}
-        for key, value in values.items():
-            field = config.FIELDS.get(key)
-            if field is None:
-                errors[key] = "Unknown field"
-                continue
-            if field.type == "secret" and value == "":
-                continue  # blank secret field on save means "leave unchanged"
-            try:
-                config.set(key, value)
-            except config.ConfigError as e:
-                errors[key] = str(e)
-        for key in clear_keys:
-            try:
-                config.clear(key)
-            except config.ConfigError as e:
-                errors[key] = str(e)
-
-        if errors:
-            self._json({"error": "Some fields could not be updated", "fields": errors}, 400)
-            return
-        self._json({"ok": True, "fields": config.describe_all()})
-
-    @requires_feature("spoolman")
-    def _handle_test_spoolman(self):
-        self._read_body()
-        result = test_spoolman_connection()
-        config.record_test_result("spoolman", result["ok"], result["message"])
-        self._json(result)
 
     # ── Response helper ───────────────────────────────────────────────────────
 
     def _json(self, data, code: int = 200):
+        log.debug("[HTTP] %s %s -> %s", self.command, self.path.split("?")[0], code)
         body = json.dumps(data).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        if getattr(self, "_cors", False):
+            self.send_header("Access-Control-Allow-Origin", "*")   # token-only API: no cookies involved
         self.end_headers()
         self.wfile.write(body)
 
@@ -1080,8 +902,8 @@ class SPHandler(SimpleHTTPRequestHandler):
 # before the request line is visible, so PWA installs over the self-signed
 # cert on HTTPS_PORT keep using the separate WSS_PORT.
 
-_ws_loop = None
-_ws_connection_factory = None
+_ws_loop: asyncio.AbstractEventLoop | None = None
+_ws_connection_factory: Callable[..., Any] | None = None
 
 
 def set_ws_adopter(loop, connection_factory) -> None:
@@ -1090,6 +912,7 @@ def set_ws_adopter(loop, connection_factory) -> None:
     starts accepting connections."""
     global _ws_loop, _ws_connection_factory
     _ws_loop = loop
+    http_common.set_ws_loop(loop)
     _ws_connection_factory = connection_factory
 
 
@@ -1104,7 +927,7 @@ def _looks_like_ws_upgrade(sock, timeout: float = 1.0) -> bool:
         while time.time() < deadline:
             try:
                 data = sock.recv(4096, socket.MSG_PEEK)
-            except socket.timeout:
+            except TimeoutError:
                 continue
             except OSError:
                 break
@@ -1117,21 +940,33 @@ def _looks_like_ws_upgrade(sock, timeout: float = 1.0) -> bool:
 
 
 def _adopt_ws_socket(sock, client_address) -> None:
+    loop = _ws_loop
+    factory = _ws_connection_factory
+    if loop is None or factory is None:   # never adopted without a loop; be honest
+        try:
+            sock.close()
+        except Exception:
+            pass
+        return
+
     async def _do():
         try:
-            await _ws_loop.connect_accepted_socket(_ws_connection_factory, sock)
+            await loop.connect_accepted_socket(factory, sock)
         except Exception as e:
-            print(f"[WS] Combo adopt failed for {client_address}: {e}")
+            log.warning(f"[WS] Combo adopt failed for {client_address}: {e}")
             try:
                 sock.close()
             except Exception:
                 pass
-    asyncio.run_coroutine_threadsafe(_do(), _ws_loop)
+    asyncio.run_coroutine_threadsafe(_do(), loop)
 
 
 class ComboHTTPServer(ThreadingHTTPServer):
     """ThreadingHTTPServer that also accepts WebSocket upgrades on the same
     port (see module note above)."""
+
+    # Set on the HTTPS server instance; read via getattr in _check_auth.
+    _is_https: bool = False
 
     def process_request(self, request, client_address):
         if _ws_loop is None:
@@ -1161,8 +996,16 @@ class ComboHTTPServer(ThreadingHTTPServer):
 
 def run_http(port: int) -> None:
     server = ComboHTTPServer(("0.0.0.0", port), SPHandler)
-    print(f"[HTTP] Serving on http://0.0.0.0:{port}")
+    log.info(f"[HTTP] Serving on http://0.0.0.0:{port}")
     server.serve_forever()
+
+
+class HTTPSOnlyServer(ThreadingHTTPServer):
+    """Plain ThreadingHTTPServer for the HTTPS port. It never adopts WebSocket
+    upgrades (the browser WS ports are separate); SPHandler reads _is_https to
+    mark cookies secure."""
+
+    _is_https = True
 
 
 def run_https(port: int) -> None:
@@ -1170,8 +1013,7 @@ def run_https(port: int) -> None:
         return
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(str(CERT_FILE), str(KEY_FILE))
-    server = ThreadingHTTPServer(("0.0.0.0", port), SPHandler)
+    server = HTTPSOnlyServer(("0.0.0.0", port), SPHandler)
     server.socket = ctx.wrap_socket(server.socket, server_side=True)
-    server._is_https = True
-    print(f"[HTTPS] Serving on https://0.0.0.0:{port}")
+    log.info(f"[HTTPS] Serving on https://0.0.0.0:{port}")
     server.serve_forever()
