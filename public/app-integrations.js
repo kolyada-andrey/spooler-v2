@@ -205,6 +205,13 @@ const _INTEGRATION_GROUPS = [
 const _catalogueEl = document.querySelector(".integrations-catalogue");
 const _openIntegrationGroups = new Set();   // groups the user has opened, kept across re-renders (e.g. after "Test connection")
 
+function _integrationInputChanged(input) {
+  if (input.disabled) return false;
+  return input.type === "checkbox"
+    ? input.checked !== input.defaultChecked
+    : input.value !== input.defaultValue;
+}
+
 function _renderIntegrationsList() {
   const container = document.getElementById("integrations-list");
   if (!container) return;
@@ -259,7 +266,7 @@ function _renderIntegrationsList() {
     const testHtml = group.testKey ? `
       <div class="integration-test-row">
         <button type="button" class="btn btn-secondary btn-sm" data-test-key="${escAttr(group.testKey)}">Test connection</button>
-        ${test ? `<span class="integration-test-result ${test.ok ? "ok" : "fail"}">${escHtml(test.message)}</span>` : ""}
+        <span class="integration-test-result ${test?.ok ? "ok" : "fail"}" aria-live="polite">${test ? escHtml(test.message) : ""}</span>
       </div>` : "";
 
     return `
@@ -286,15 +293,31 @@ function _renderIntegrationsList() {
   container.querySelectorAll("button[data-test-key]").forEach(btn => {
     btn.addEventListener("click", async () => {
       const key = btn.dataset.testKey;
+      const output = btn.parentElement.querySelector(".integration-test-result");
+      const inputs = btn.closest(".integration-group").querySelectorAll("[data-config-key]");
+      if (Array.from(inputs).some(_integrationInputChanged)) {
+        output.classList.remove("ok");
+        output.classList.add("fail");
+        output.textContent = "Click Save at the bottom of the page, then test again.";
+        return;
+      }
       btn.disabled = true;
       btn.textContent = "Testing…";
+      let result;
       try {
         const r = await fetch(`/api/integrations/${encodeURIComponent(key)}/test`, { method: "POST" });
-        integrations.tests[key] = await r.json();
+        const data = await r.json();
+        result = r.ok ? data : { ok: false, message: data.error || `Test failed (HTTP ${r.status}).` };
       } catch (e) {
-        integrations.tests[key] = { ok: false, message: e.message };
+        result = { ok: false, message: e.message };
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Test connection";
       }
-      _renderIntegrationsList();
+      integrations.tests[key] = result;
+      output.classList.toggle("ok", Boolean(result.ok));
+      output.classList.toggle("fail", !result.ok);
+      output.textContent = result.message;
     });
   });
 
@@ -331,9 +354,11 @@ function _renderServerSettings() {
 document.getElementById("btn-integrations-save")?.addEventListener("click", async () => {
   const values = {};
   document.querySelectorAll("#integrations-list [data-config-key]").forEach(input => {
+    if (!_integrationInputChanged(input)) return;
     const key = input.dataset.configKey;
     values[key] = input.type === "checkbox" ? input.checked : input.value;
   });
+  if (!Object.keys(values).length) return;
   try {
     const r = await fetch("/api/integrations", {
       method: "PATCH",
@@ -342,7 +367,7 @@ document.getElementById("btn-integrations-save")?.addEventListener("click", asyn
     });
     const data = await r.json();
     if (!r.ok) {
-      toast(data.error || "Could not save", true);
+      toast(Object.values(data.fields || {}).join("\n") || data.error || "Could not save", true);
       return;
     }
     toast("Saved");

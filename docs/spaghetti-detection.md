@@ -27,7 +27,7 @@ Only the `ml_api` service is started, not the whole Obico server. To require an 
    - **Detector address**: for example `http://192.0.2.10:3333`.
    - **Detector access token**: only if you set `ML_API_TOKEN`.
    - **Spooler's address as the detector sees it**: for example `http://192.0.2.10:8080`. The ML API fetches each picture from Spooler itself, so this must be an address the detector container can reach (not `localhost` unless both run in the same network namespace).
-   - Press **Test connection**.
+   - Click **Save** at the bottom of the page, then press **Test connection**.
 3. **Settings → Notifications → Possible print failure**: switch on (and *Include photo* if you want the picture).
 
 ## How it decides
