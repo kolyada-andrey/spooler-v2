@@ -1,8 +1,4 @@
-# Spooler + Spoolman  (production — uses pre-built image)
-#
-# Quick start (no git clone needed):
-#   curl -fsSL https://raw.githubusercontent.com/tharje/spooler-v2/main/docker-compose.yml -o docker-compose.yml
-#   docker compose up -d
+# Spooler + Spoolman — fork build with persistent host directories
 #
 # network_mode: host is required on Linux so Spooler can:
 #   - send UDP broadcast on port 3000 (printer discovery)
@@ -15,26 +11,22 @@ services:
     network_mode: host
     environment:
       SPOOLMAN_PORT: "7912"
+      TZ: Europe/Minsk
     volumes:
       - /opt/spooler-data/spoolman:/home/app/.local/share/spoolman
     restart: unless-stopped
 
   spooler:
     build: .
-    # To use pre-built image instead:
-    #   replace the build line above with:  image: ghcr.io/tharje/spooler-v2:latest
     network_mode: host
     env_file:
       - path: .env
         required: false
     environment:
       DATA_DIR: /data
+      TZ: Europe/Minsk
     volumes:
       - /opt/spooler-data/spooler:/data
     depends_on:
       - spoolman
     restart: unless-stopped
-
-volumes:
-  spoolman_data:
-  spooler_data:

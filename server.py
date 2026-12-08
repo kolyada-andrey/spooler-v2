@@ -9,6 +9,7 @@ import contextlib
 import logging
 import os
 import ssl as _ssl
+import signal
 import sys
 import threading
 from pathlib import Path
@@ -48,7 +49,7 @@ try:
     from websockets.frames import CloseCode as _WSCloseCode
 except ImportError:
     try:
-        from websockets.server import serve as ws_serve
+        from websockets.server import serve as ws_serve  # type: ignore[attr-defined,no-redef]
     except ImportError:
         ws_serve = None  # type: ignore
     _WSServer = None  # type: ignore
@@ -56,9 +57,22 @@ except ImportError:
 import auth
 import state
 from auth import AUTH_ENABLED, BCRYPT_AVAILABLE, session_cleanup_loop
+
+import channels
+import diagnostics
+import spaghetti
+import dataset
+import job_queue
+import print_requests
+import idle_guard
+import spoolman
+import telegram_commands
+import update_check
+import logs
+import uploads
 from backup import check_startup_backup, daily_backup_loop
 from http_handler import run_http, run_https, set_ws_adopter
-from persistence import DATA_DIR, load_printers, load_tray_map, migrate_history_ids
+from persistence import DATA_DIR, cleanup_orphan_snapshots, load_printers, load_tray_map, migrate_history_ids
 from printers import PRINTER_TYPES, make_printer
 from push import init_vapid
 from ws_handler import browser_handler
@@ -84,37 +98,89 @@ HTTP_PORT     = int(os.getenv("HTTP_PORT",  "8080"))
 HTTPS_PORT    = int(os.getenv("HTTPS_PORT", "8443"))
 WS_PORT       = int(os.getenv("WS_PORT",   "8765"))
 WSS_PORT      = int(os.getenv("WSS_PORT",  "8766"))
+log = logging.getLogger(__name__)
+
 HTTPS_ENABLED = os.getenv("HTTPS_ENABLED", "true").lower() != "false"
 
 # Wire the auth file path now that DATA_DIR is resolved
 auth.set_auth_file(DATA_DIR / "auth.json")
 
+# Create users.json on first run and migrate the legacy single login into it.
+import users
+
+users.ensure_initialised()
+
+
+async def _ledger_sender() -> None:
+    """Keep trying to deliver filament deductions to Spoolman (see ledger.py)."""
+    import ledger
+    import spoolman
+    from features import is_enabled
+    loop = asyncio.get_running_loop()
+
+    def on_sent(entry, result):
+        spoolman._notify_spool_level(result, entry["printer_id"], loop)
+        # The tray inventory (the card's grams and gauge) is otherwise only
+        # rebuilt by the 60 s refresher; after a booking, refresh it now and
+        # repaint that printer instead of leaving the pre-deduction amount.
+        spoolman.refresh_after_deduction()
+        printer = state.printers.get(entry["printer_id"])
+        if printer is not None:
+            asyncio.run_coroutine_threadsafe(
+                state.broadcast_to_browsers({"type": "printer_update",
+                                             "printer": printer.to_dict()}), loop)
+
+    def on_change(summary):
+        asyncio.run_coroutine_threadsafe(
+            state.broadcast_to_browsers({"type": "ledger_update", **summary}), loop)
+
+    import config
+    config.on_change("spoolman.", lambda key, value: ledger.kick())     # new URL/credentials: try again now
+    await ledger.sender_loop(lambda: is_enabled("spoolman"), spoolman.spoolman_use,
+                             spoolman.find_spool_at_location, on_sent, on_change)
+
+
+async def _service_daily() -> None:
+    """Reminders that count days come due without a print ending; check a few times a day."""
+    await asyncio.sleep(120)
+    while True:
+        for p in list(state.printers.values()):
+            p._announce_service_due()
+        await asyncio.sleep(6 * 3600)
+
 
 async def main() -> None:
+    diagnostics.install_log_capture()
+    logs.setup()
     if ws_serve is None:
         print("\n[ERROR] Please install the 'websockets' package first.")
         print("  python3 -m venv venv && . venv/bin/activate && pip install websockets")
         sys.exit(1)
 
     if not AUTH_ENABLED:
-        print("[Auth] WARNING: AUTH_ENABLED=false – Spooler is open to everyone on the network!")
+        log.warning("[Auth] AUTH_ENABLED=false – Spooler is open to everyone on the network!")
     elif not BCRYPT_AVAILABLE:
-        print("[Auth] WARNING: 'bcrypt' package not installed – authentication will not work.")
+        log.warning("[Auth] 'bcrypt' package not installed – authentication will not work.")
         print("       Install it: pip install bcrypt")
-    elif not auth._has_password():
-        print("[Auth] No password configured – first-time setup required via the web UI")
+    elif not users.any_users():
+        log.info("[Auth] No users configured – first-time setup required via the web UI")
     else:
-        print(f"[Auth] Authentication enabled (user: {auth._get_username()})")
+        n = len(users.list_users())
+        log.info(f"[Auth] Authentication enabled ({n} user{'s' if n != 1 else ''})")
 
     init_vapid()
     check_startup_backup()
     migrate_history_ids()
+    removed = cleanup_orphan_snapshots()
+    if removed:
+        log.info(f"[Snapshots] Removed {removed} orphaned picture file(s)")
+    uploads.remove_stale_uploads()
 
     # Load saved printers
     for entry in load_printers():
         ptype = entry.get("printer_type", "cc1")
         if ptype not in PRINTER_TYPES:
-            print(f"[Config] Skipping unknown printer type '{ptype}' for {entry.get('name')}")
+            log.warning(f"[Config] Skipping unknown printer type '{ptype}' for {entry.get('name')}")
             continue
         pc = make_printer(
             ptype,
@@ -123,15 +189,39 @@ async def main() -> None:
             entry["name"],
             access_code=entry.get("access_code", ""),
         )
+        pc.auto_light = bool(entry.get("auto_light", False))
         state.printers[pc.id] = pc
         pc._task = asyncio.create_task(pc.start())
     if state.printers:
-        print(f"[Config] Loaded {len(state.printers)} saved printer(s)")
+        log.info(f"[Config] Loaded {len(state.printers)} saved printer(s)")
 
     state.tray_map = load_tray_map()
+    # Keep the shared Spoolman inventory fresh in the background; the config,
+    # the external API and the MQTT/HA projection all read the same snapshot.
+    spoolman.start_refresher()
+
+    # Event bus: record the main loop (publish from threads) and
+    # subscribe the channels. Before any printer task starts, so the very
+    # first events have their subscribers.
+    state.remember_loop()
+    channels.wire()
 
     asyncio.create_task(session_cleanup_loop())
     asyncio.create_task(daily_backup_loop())
+    asyncio.create_task(_ledger_sender())
+    asyncio.create_task(spaghetti.watch_loop())
+    asyncio.create_task(dataset.collect_loop())
+    asyncio.create_task(job_queue.assign_loop())
+    asyncio.create_task(print_requests.sync_loop())
+    asyncio.create_task(idle_guard.watch_loop())
+    asyncio.create_task(update_check.check_loop())
+    asyncio.create_task(telegram_commands.poll_loop())
+
+    # Startup is done: the bus tells every channel that wants to do one-shot
+    # startup work (power reads the switch states). Fire-and-forget, so a slow
+    # plug never delays the server.
+    state.publish("startup_complete")
+    asyncio.create_task(_service_daily())
 
     # Let the plain HTTP server (port HTTP_PORT) also adopt WebSocket upgrade
     # requests it sees — combo mode, so single-port tunnels/proxies work.
@@ -180,7 +270,7 @@ async def main() -> None:
             class _AlwaysServing:
                 def is_serving(self) -> bool:
                     return True
-            combo_ws_server.server = _AlwaysServing()
+            combo_ws_server.server = _AlwaysServing()  # type: ignore[assignment]
 
             def _combo_connection_factory():
                 protocol = _WSServerProtocol(max_size=2**20)
@@ -191,9 +281,9 @@ async def main() -> None:
 
             set_ws_adopter(asyncio.get_running_loop(), _combo_connection_factory)
         except Exception as e:
-            print(f"[WS] Combo (same-port) WebSocket support failed to initialize: {e}")
+            log.warning(f"[WS] Combo (same-port) WebSocket support failed to initialize: {e}")
     else:
-        print("[WS] Combo (same-port) WebSocket support unavailable — needs a newer 'websockets' package.")
+        log.warning("[WS] Combo (same-port) WebSocket support unavailable — needs a newer 'websockets' package.")
 
     http_thread = threading.Thread(target=run_http, args=(HTTP_PORT,), daemon=True)
     http_thread.start()
@@ -208,14 +298,14 @@ async def main() -> None:
                 ssl_ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
                 ssl_ctx.load_cert_chain(str(CERT_FILE), str(KEY_FILE))
             except Exception as e:
-                print(f"[WSS] SSL context error: {e}")
+                log.warning(f"[WSS] SSL context error: {e}")
 
         https_thread = threading.Thread(target=run_https, args=(HTTPS_PORT,), daemon=True)
         https_thread.start()
 
-    print(f"[WS]   Browser WebSocket on ws://0.0.0.0:{WS_PORT}")
+    log.info(f"[WS]   Browser WebSocket on ws://0.0.0.0:{WS_PORT}")
     if ssl_ctx:
-        print(f"[WSS]  Browser WebSocket on wss://0.0.0.0:{WSS_PORT}")
+        log.info(f"[WSS]  Browser WebSocket on wss://0.0.0.0:{WSS_PORT}")
 
     async with contextlib.AsyncExitStack() as stack:
         await stack.enter_async_context(
@@ -233,7 +323,21 @@ async def main() -> None:
         else:
             print("  HTTPS: disabled (HTTPS_ENABLED=false)")
         print("─" * 50 + "\n")
-        await asyncio.Future()  # run forever
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, stop.set)
+            except (NotImplementedError, RuntimeError):
+                pass
+        await stop.wait()   # run until docker stop / Ctrl-C
+        # Save the running prints' filament figures so the next start carries on from here.
+        for p in list(state.printers.values()):
+            try:
+                p.save_accounting_now()
+            except Exception as e:
+                log.warning(f"[Shutdown] Could not save accounting for {p.name}: {e}")
+        log.info("Shutting down.")
 
 
 if __name__ == "__main__":
