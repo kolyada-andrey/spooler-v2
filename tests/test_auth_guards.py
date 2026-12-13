@@ -219,6 +219,30 @@ def test_posting_to_spoolman_needs_the_proxy_switched_on(monkeypatch):
     assert status == 404 and proxied == []
 
 
+def test_spoolman_put_requires_login_and_forwards_to_the_proxy(monkeypatch):
+    monkeypatch.setattr(http_handler, "proxy_spoolman_enabled", lambda: True)
+    proxied = []
+    monkeypatch.setattr(http_handler.SPHandler, "_proxy_spoolman_ui",
+                        lambda self, *args: proxied.append(args))
+    monkeypatch.setattr(http_handler, "_auth_ok", lambda h: False)
+    status, _ = _call("PUT", "/api/v1/spool/1/measure", body={"weight": 100})
+    assert status == 401 and not proxied
+
+    monkeypatch.setattr(http_handler, "_auth_ok", lambda h: True)
+    def deny(self, perm):
+        assert perm == "filament.manage"
+        self._json({"error": "forbidden"}, 403)
+        return False
+
+    monkeypatch.setattr(http_handler.SPHandler, "_require", deny)
+    status, _ = _call("PUT", "/api/v1/spool/1/measure", body={"weight": 100})
+    assert status == 403 and not proxied
+
+    monkeypatch.setattr(http_handler.SPHandler, "_require", lambda self, perm: perm == "filament.manage")
+    _call("PUT", "/api/v1/spool/1/measure", body={"weight": 100})
+    assert proxied == [("PUT", "/api/v1/spool/1/measure", b'{"weight": 100}')]
+
+
 # ── backups need backup.manage; old sessions end with the account or password ──
 
 def _call_as(method, path, token, body=None):

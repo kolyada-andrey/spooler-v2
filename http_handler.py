@@ -704,6 +704,19 @@ class SPHandler(ExternalRoutesMixin, ProxyMixin, AdminMixin, RequestsMixin, Simp
         else:
             self._json({"error": "Not found"}, 404)
 
+    def do_PUT(self):
+        if not self._check_auth():
+            return
+        if proxy_spoolman_enabled() and self.path.startswith("/api/v1/"):
+            if self._require("filament.manage"):
+                self._proxy_spoolman_ui("PUT", self.path, self._read_body())
+            return
+        if self.path.startswith("/api/spoolman/"):
+            if self._require("filament.manage"):
+                self._proxy_spoolman("PUT", self.path[len("/api/spoolman"):], self._read_body())
+            return
+        self._json({"error": "Not found"}, 404)
+
     def do_DELETE(self):
         if not self._check_auth():
             return

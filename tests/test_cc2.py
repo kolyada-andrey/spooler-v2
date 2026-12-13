@@ -153,7 +153,7 @@ def test_camera_connected_stays_unknown_without_external_device(printer):
 
 # ── Canvas detection and spool mapping ──────────────────────────────────────
 
-def test_has_canvas_requires_an_active_reported_tray(printer):
+def test_has_canvas_ignores_placeholder_trays_and_accepts_connected_idle_unit(printer):
     assert not printer._has_canvas()
 
     printer._cc2_state["canvas_info"] = {"canvas_list": []}
@@ -169,6 +169,72 @@ def test_has_canvas_requires_an_active_reported_tray(printer):
 
     printer._cc2_state["canvas_info"]["active_tray_id"] = 0
     assert printer._has_canvas()
+    printer._cc2_state["canvas_info"]["active_tray_id"] = -1
+    printer._cc2_state["canvas_info"]["canvas_list"][0]["connected"] = 1
+    assert printer._has_canvas()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_links", [{}, {"pid1": {"0": 8}}])
+async def test_canvas_telemetry_syncs_idle_slots_and_preserves_manual_changes(printer, monkeypatch, old_links):
+    index = {
+        11: {"material": "PLA", "color_hex": "112233", "vendor": "Elegoo"},
+        12: {"material": "PETG", "color_hex": "556677", "vendor": "Elegoo"},
+    }
+    moves = []
+    monkeypatch.setattr(state, "tray_map", old_links)
+    monkeypatch.setattr("printers.cc2.fetch_spool_index", lambda: index)
+    monkeypatch.setattr("printers.cc2.spoolman_set_location", lambda spool, _: moves.append(("set", spool)))
+    monkeypatch.setattr("printers.cc2.spoolman_release", lambda spool, _: moves.append(("release", spool)))
+    monkeypatch.setattr(printer, "_update_filament_density", lambda: None)
+
+    async def report(material, color, status=1):
+        response = _FakeMessage("elegoo/SN123/cli1/api_response", {
+            "method": 2005,
+            "result": {"canvas_info": {"active_tray_id": -1, "canvas_list": [{
+                "connected": 1, "tray_list": [{
+                    "tray_id": 0, "status": status, "brand": "ELEGOO",
+                    "filament_type": material, "filament_color": color,
+                }],
+            }]}},
+        })
+        await printer._handle_mqtt_message(response)
+        if printer._canvas_sync_task:
+            await printer._canvas_sync_task
+
+    stale_spool = bool(old_links)
+    await report("PLA", "#112233")
+    assert printer.status["canvas_info"]["active_tray_id"] == -1
+    assert state.tray_map["pid1"] == {"0": 11}
+    await report("PETG", "#556677")
+    assert state.tray_map["pid1"] == {"0": 12}
+    expected_moves = [("set", 11), ("release", 8)] if stale_spool else [("set", 11)]
+    assert moves == [*expected_moves, ("set", 12), ("release", 11)]
+
+    state.tray_map["pid1"]["0"] = 42  # manual change for the same loaded filament
+    await report("PETG", "#556677")
+    assert state.tray_map["pid1"] == {"0": 42}
+    await report("", "", status=0)
+    assert state.tray_map["pid1"] == {}
+    assert moves[-1] == ("release", 42)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spool_count,tray_count", [(2, 1), (1, 2)])
+async def test_canvas_does_not_guess_ambiguous_spool_links(printer, monkeypatch, spool_count, tray_count):
+    monkeypatch.setattr(state, "tray_map", {})
+    monkeypatch.setattr("printers.cc2.fetch_spool_index", lambda: {
+        sid: {"material": "PLA", "color_hex": "112233"} for sid in range(1, spool_count + 1)
+    })
+    printer._cc2_state["canvas_info"] = {"canvas_list": [{
+        "connected": 1, "tray_list": [
+            {"tray_id": tid, "status": 1, "filament_type": "PLA", "filament_color": "#112233"}
+            for tid in range(tray_count)
+        ],
+    }]}
+    printer._queue_canvas_sync()
+    await printer._canvas_sync_task
+    assert not state.tray_map
 
 
 @pytest.mark.asyncio

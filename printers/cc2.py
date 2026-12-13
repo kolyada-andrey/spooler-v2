@@ -9,6 +9,7 @@ import math
 import secrets
 import time
 import uuid
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -18,9 +19,11 @@ from persistence import dump_raw_message, save_tray_map
 from printers.base import PrinterConnection
 from printers.error_codes import is_api_result_code, lookup as lookup_error_code
 from spoolman import (
+    fetch_spool_index,
     infer_material_from_name,
     parse_cc2_filename,
     spoolman_find_or_create_by_material_color,
+    spoolman_release,
     spoolman_set_location,
     spoolman_assign,
 )
@@ -181,7 +184,10 @@ class CC2Connection(PrinterConnection):
         self._extruded_this_print = False  # this print has had a non-zero duration
         self._unanswered          = 0  # requests sent since the printer last answered this client
         self._prev_active_tray_id = -2  # sentinel: not yet seen
-        self._canvas_locations_synced = False
+        self._canvas_report: dict[str, tuple[str, str, str] | None] = {}
+        self._canvas_synced: dict[str, tuple[str, str, str] | None] = {}
+        self._canvas_sync_task: asyncio.Task | None = None
+        self._canvas_retry_at = 0.0
         self._single_spool_confirmed = False
         self._pending_thumb_fut: asyncio.Future | None = None
         self._pending_meta_fut:  asyncio.Future | None = None
@@ -200,7 +206,8 @@ class CC2Connection(PrinterConnection):
 
     async def connect(self) -> None:
         self._prev_active_tray_id = -2
-        self._canvas_locations_synced = False
+        self._canvas_report = {}
+        self._cc2_state.pop("canvas_info", None)
         if not AIOMQTT_AVAILABLE:
             log.warning(f"[Printer {self.name}] aiomqtt not installed — CC2 unavailable")
             await self._broadcast_state()
@@ -431,8 +438,6 @@ class CC2Connection(PrinterConnection):
                         self._begin_print_tracking(
                             self._current_filename
                         )
-                    loop = asyncio.get_running_loop()
-                    loop.run_in_executor(None, self._sync_spoolman_locations)
                 else:
                     log.warning(f"[Printer {self.name}] CC2 registration failed: {p}")
             except Exception:
@@ -573,6 +578,8 @@ class CC2Connection(PrinterConnection):
                 # carries fresh print_status, so transitions must be checked
                 # here too or a print start/end seen only via polling is missed.
                 await self._check_print_transition()
+                if "canvas_info" in updates:
+                    self._queue_canvas_sync()
                 await self._broadcast_state()
             return
 
@@ -583,6 +590,8 @@ class CC2Connection(PrinterConnection):
         deep_merge(self._cc2_state, result)
         self._apply_cc2_status()
         await self._check_print_transition()
+        if "canvas_info" in result:
+            self._queue_canvas_sync()
         await self._broadcast_state()
 
     async def request_file_list(self) -> bool:
@@ -648,55 +657,150 @@ class CC2Connection(PrinterConnection):
             "color_map":    meta.get("color_map"),
         })
 
-    def _sync_spoolman_locations(self) -> None:
-        """On connect, push Canvas tray-linked spools to Spoolman.
+    def _canvas_trays(self) -> list[dict]:
+        """Read physical trays, including when a connected Canvas is idle."""
+        info = self._cc2_state.get("canvas_info") or {}
+        if not isinstance(info, dict) or not isinstance(info.get("canvas_list"), list):
+            return []
+        active = self._active_canvas_tray()
+        trays = []
+        for unit in info["canvas_list"]:
+            if not isinstance(unit, dict) or not isinstance(unit.get("tray_list"), list):
+                continue
+            reported = [tray for tray in unit["tray_list"] if isinstance(tray, dict)]
+            connected = unit.get("connected")
+            if connected in (1, "1") or (
+                connected is None and active >= 0
+                and any(tray.get("tray_id") in (active, str(active)) for tray in reported)
+            ):
+                trays.extend(reported)
+        return trays
 
-        A regular CC2 has no Canvas and uses one spool assigned directly to
-        the printer's Spoolman location.  Never reinterpret a persisted tray
-        map as a Canvas for such a printer.
-        """
-        if not self._has_canvas():
-            return
-        for spool_id in (state.tray_map.get(self.id) or {}).values():
-            if spool_id is not None:
-                spoolman_set_location(spool_id, self.id)
+    def _active_canvas_tray(self) -> int:
+        try:
+            return int(self._cc2_state["canvas_info"].get("active_tray_id", -1))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return -1
 
     def _has_canvas(self) -> bool:
-        """Return whether the printer has reported an active physical Canvas tray.
+        return bool(self._canvas_trays())
 
-        The firmware exposes four placeholder slots even when no Canvas is
-        installed.  Those slots are indistinguishable by shape alone, but the
-        printer leaves ``active_tray_id`` at -1.  Require a non-negative
-        active tray that exists in the reported list before treating it as
-        Canvas telemetry.
-        """
-        canvas_info = self._cc2_state.get("canvas_info")
-        if not isinstance(canvas_info, dict):
-            return False
+    def _queue_canvas_sync(self) -> None:
+        report: dict[str, tuple[str, str, str] | None] = {}
+        for tray in self._canvas_trays():
+            tray_id = tray.get("tray_id")
+            if type(tray_id) is not int or not 0 <= tray_id < self.tray_slots:
+                continue
+            status = tray.get("status")
+            if status in (0, "0"):
+                report[str(tray_id)] = None
+            elif status in (1, 2, "1", "2"):
+                material = str(tray.get("filament_type") or "").strip().upper()
+                color = str(tray.get("filament_color") or "").strip().lstrip("#").upper()
+                brand = str(tray.get("brand") or "").strip().casefold()
+                if material and len(color) == 6 and all(c in "0123456789ABCDEF" for c in color):
+                    report[str(tray_id)] = (material, color, brand)
+        if report != self._canvas_report:
+            self._canvas_report = report
+            self._canvas_retry_at = 0.0
+        if not is_enabled("spoolman") or time.monotonic() < self._canvas_retry_at:
+            return
+        if self._canvas_sync_task and not self._canvas_sync_task.done():
+            return
+        pending = {key: value for key, value in report.items()
+                   if key not in self._canvas_synced or self._canvas_synced[key] != value}
+        if pending:
+            self._canvas_sync_task = asyncio.create_task(self._sync_canvas_spools(report, pending))
+
+    async def _sync_canvas_spools(self, report: dict, pending: dict) -> None:
+        loop = asyncio.get_running_loop()
+        before = dict(state.tray_map.get(self.id) or {})
+        self._canvas_retry_at = time.monotonic() + 30
         try:
-            active_tray_id = int(canvas_info.get("active_tray_id", -1))
-        except (TypeError, ValueError):
-            return False
-        if active_tray_id < 0:
-            return False
-        canvas_list = canvas_info.get("canvas_list")
-        if not isinstance(canvas_list, list):
-            return False
-        for canvas in canvas_list:
-            if not isinstance(canvas, dict):
+            index = await loop.run_in_executor(None, fetch_spool_index)
+        except Exception as exc:
+            log.debug("[Printer %s] Canvas inventory lookup failed: %s", self.name, type(exc).__name__)
+            return
+        if report != self._canvas_report or not self.connected:
+            return
+
+        links = state.tray_map.get(self.id, {})
+        taken = Counter(spool for slots in state.tray_map.values() for spool in slots.values())
+        other_locations = {value for pid, printer in state.printers.items() if pid != self.id
+                           for value in (pid, printer.name)}
+        proposals: dict[str, int | None] = {}
+        for key, profile in pending.items():
+            previous = links.get(key)
+            if previous != before.get(key):
+                # The user selected a spool while the inventory was loading.
+                self._canvas_synced[key] = profile
                 continue
-            trays = canvas.get("tray_list")
-            if not isinstance(trays, list):
+            if profile is None:
+                if key in self._canvas_synced or previous is None:
+                    proposals[key] = None
+                else:
+                    self._canvas_synced[key] = None
                 continue
-            for tray in trays:
-                if not isinstance(tray, dict):
-                    continue
-                try:
-                    if int(tray.get("tray_id", -1)) == active_tray_id:
-                        return True
-                except (TypeError, ValueError):
-                    continue
-        return False
+            material, color, brand = profile
+            matches = [
+                spool_id for spool_id, spool in index.items()
+                if type(spool_id) is int and taken[spool_id] <= int(spool_id == previous)
+                and spool.get("location") not in other_locations and not spool.get("archived")
+                and str(spool.get("material") or "").upper() == material
+                and str(spool.get("color_hex") or "").lstrip("#").upper() == color
+                and (spool.get("remaining_g") is None or spool["remaining_g"] > 0)
+                and (not brand or brand == "generic"
+                     or str(spool.get("vendor") or "").strip().casefold() == brand)
+            ]
+            if previous in matches:
+                proposals[key] = previous
+            elif len(matches) == 1:
+                proposals[key] = matches[0]
+            elif previous is not None and key in self._canvas_synced:
+                proposals[key] = None
+            elif previous is not None:
+                # With no clear replacement, retain the saved link on startup.
+                self._canvas_synced[key] = profile
+
+        counts = Counter(spool_id for spool_id in proposals.values() if spool_id is not None)
+        changed = {}
+        for key, spool_id in proposals.items():
+            if spool_id is not None and counts[spool_id] > 1:
+                continue
+            if spool_id is not None or pending[key] is None:
+                self._canvas_synced[key] = pending[key]
+            if links.get(key) != spool_id:
+                changed[key] = spool_id
+                if spool_id is None:
+                    links.pop(key, None)
+                else:
+                    links[key] = spool_id
+        if not changed:
+            return
+        state.tray_map[self.id] = links
+        try:
+            await loop.run_in_executor(None, save_tray_map, state.tray_map)
+        except OSError:
+            for key, spool_id in changed.items():
+                if links.get(key) == spool_id:
+                    if key in before:
+                        links[key] = before[key]
+                    else:
+                        links.pop(key, None)
+                    self._canvas_synced.pop(key, None)
+            log.warning("[Printer %s] Could not save CANVAS spool links", self.name, exc_info=True)
+            return
+        self._on_tray_change(self._tray_spool(), from_idle=True)
+        await state.publish_now("tray_map_changed", printer_id=self.id)
+        await state.broadcast_to_browsers({"type": "tray_map", "tray_map": state.tray_map})
+        for key, spool_id in changed.items():
+            if spool_id is not None and links.get(key) == spool_id:
+                await loop.run_in_executor(None, spoolman_set_location, spool_id, self.id)
+            previous = before.get(key)
+            if previous is not None and previous not in links.values():
+                await loop.run_in_executor(None, spoolman_release, previous, self.id)
+        await loop.run_in_executor(None, self._update_filament_density)
+        await self._broadcast_state()
 
     def _active_error_codes(self) -> list:
         """Printer fault codes currently reported, in report order.
@@ -825,12 +929,9 @@ class CC2Connection(PrinterConnection):
             )
 
     async def _auto_link_spools_from_metadata(self, meta: dict) -> None:
-        """Auto-assign a single spool or link reported Canvas trays.
-
-        Single-material printers are assigned exactly one matching spool at
-        the printer's Spoolman location.  Only a confirmed physical Canvas
-        may create tray_map entries.
-        """
+        """Auto-assign an external spool using filename and file metadata."""
+        if self._has_canvas():
+            return
         color_map = meta.get("color_map")
         meta_filename = str(meta.get("filename") or "")
         current_filename = str(self._current_filename or "")
@@ -867,143 +968,62 @@ class CC2Connection(PrinterConnection):
 
         loop = asyncio.get_running_loop()
 
-        if not self._has_canvas():
-            # There is no physical slot to map.  Only a single material can
-            # be safely auto-assigned to this printer; a multi-colour file
-            # requires real Canvas slot telemetry.
-            if len(color_map) != 1 or not isinstance(color_map[0], dict):
-                return
-            item = color_map[0]
-            material = str(
-                filename_meta.get("material") or item.get("name") or ""
-            ).strip()
-            color = str(
-                filename_meta.get("color_hex") or item.get("color") or ""
-            ).strip()
-            filament_name = str(
-                filename_meta.get("display_name")
-                or filename_meta.get("filament_name")
-                or ""
-            ).strip()
-            vendor_name = str(filename_meta.get("vendor_name") or "").strip()
-            if not material or not color:
-                return
-            spool = await loop.run_in_executor(
-                None,
-                spoolman_find_or_create_by_material_color,
-                material,
-                color,
-                self.id,
-                filament_name,
-                vendor_name,
-            )
-            if (
-                not spool or not self._print_is_active()
-                or not self._same_filename(current_filename, self._current_filename)
-            ):
-                return
-            spool_id = int(spool["id"])
-            assigned = await loop.run_in_executor(None, spoolman_assign, self.id, spool_id)
-            if (
-                not assigned or not self._print_is_active()
-                or not self._same_filename(current_filename, self._current_filename)
-            ):
-                return
-            density = (spool.get("filament") or {}).get("density")
-            if density:
-                try:
-                    self.filament_density = float(density)
-                except (TypeError, ValueError):
-                    pass
-            self._on_tray_change(spool_id, from_idle=True)
-            self._single_spool_confirmed = True
-            self.status["canvas_present"] = False
-            log.info(
-                f"[Printer {self.name}] Auto-assigned spool {spool_id} "
-                f"({material} {color})"
-            )
-            await state.broadcast_to_browsers({"type": "spool_assignment_changed", "printer_id": self.id})
-            await self._broadcast_state()
+        # There is no physical slot to map.  Only a single material can
+        # be safely auto-assigned to this printer; a multi-colour file
+        # requires real Canvas slot telemetry.
+        if len(color_map) != 1 or not isinstance(color_map[0], dict):
             return
-
-        mapping_changed = False
-
-        for item in color_map:
-            if not isinstance(item, dict):
-                continue
-
-            material = str(
-                filename_meta.get("material") or item.get("name") or ""
-            ).strip()
-            # The slicer's color_map can contain its generic preview color
-            # (#000000 in particular). The configured output filename carries
-            # default_filament_colour and is authoritative when present.
-            color = str(
-                filename_meta.get("color_hex") or item.get("color") or ""
-            ).strip()
-            filament_name = str(
-                filename_meta.get("display_name")
-                or filename_meta.get("filament_name")
-                or ""
-            ).strip()
-            vendor_name = str(filename_meta.get("vendor_name") or "").strip()
+        item = color_map[0]
+        material = str(
+            filename_meta.get("material") or item.get("name") or ""
+        ).strip()
+        color = str(
+            filename_meta.get("color_hex") or item.get("color") or ""
+        ).strip()
+        filament_name = str(
+            filename_meta.get("display_name")
+            or filename_meta.get("filament_name")
+            or ""
+        ).strip()
+        vendor_name = str(filename_meta.get("vendor_name") or "").strip()
+        if not material or not color:
+            return
+        spool = await loop.run_in_executor(
+            None,
+            spoolman_find_or_create_by_material_color,
+            material,
+            color,
+            self.id,
+            filament_name,
+            vendor_name,
+        )
+        if (
+            not spool or self._has_canvas() or not self._print_is_active()
+            or not self._same_filename(current_filename, self._current_filename)
+        ):
+            return
+        spool_id = int(spool["id"])
+        assigned = await loop.run_in_executor(None, spoolman_assign, self.id, spool_id)
+        if (
+            not assigned or not self._print_is_active()
+            or not self._same_filename(current_filename, self._current_filename)
+        ):
+            return
+        density = (spool.get("filament") or {}).get("density")
+        if density:
             try:
-                tray_id = int(item.get("t", 0))
+                self.filament_density = float(density)
             except (TypeError, ValueError):
-                tray_id = 0
-
-            if not material or not color:
-                continue
-
-            spool = await loop.run_in_executor(
-                None,
-                spoolman_find_or_create_by_material_color,
-                material,
-                color,
-                self.id,
-                filament_name,
-                vendor_name,
-            )
-            if not spool:
-                continue
-            if (
-                not self._print_is_active()
-                or not self._same_filename(current_filename, self._current_filename)
-            ):
-                break
-
-            spool_id = int(spool["id"])
-            printer_trays = state.tray_map.setdefault(self.id, {})
-            tray_key = str(tray_id)
-            if printer_trays.get(tray_key) != spool_id:
-                printer_trays[tray_key] = spool_id
-                mapping_changed = True
-
-            await loop.run_in_executor(
-                None, spoolman_set_location, spool_id, self.id
-            )
-
-            density = (spool.get("filament") or {}).get("density")
-            if density:
-                try:
-                    self.filament_density = float(density)
-                except (TypeError, ValueError):
-                    pass
-
-            log.info(
-                f"[Printer {self.name}] Auto-linked Slot {tray_id + 1} → "
-                f"Spool {spool_id} ({material} {color})"
-            )
-
-        if mapping_changed:
-            await loop.run_in_executor(None, save_tray_map, state.tray_map)
-            await state.broadcast_to_browsers({
-                "type": "tray_map",
-                "tray_map": state.tray_map,
-            })
-            await state.publish_now("tray_map_changed", printer_id=self.id)
-            if self._same_filename(current_filename, self._current_filename):
-                self._on_tray_change(self._tray_spool(), from_idle=True)
+                pass
+        self._on_tray_change(spool_id, from_idle=True)
+        self._single_spool_confirmed = True
+        self.status["canvas_present"] = False
+        log.info(
+            f"[Printer {self.name}] Auto-assigned spool {spool_id} "
+            f"({material} {color})"
+        )
+        await state.broadcast_to_browsers({"type": "spool_assignment_changed", "printer_id": self.id})
+        await self._broadcast_state()
 
     # Verified on a real CC2 (fw 02.01.00.00) by the owner, 2026-10-08. Follows what
     # Elegoo's own elegoo-link SDK (the library ElegooSlicer uses) does -- chunked
@@ -1474,12 +1494,7 @@ class CC2Connection(PrinterConnection):
         # single-material printer and must keep its regular spool UI intact.
         ci = s.get("canvas_info", {})
         if self._has_canvas():
-            if not self._canvas_locations_synced:
-                self._canvas_locations_synced = True
-                asyncio.get_running_loop().run_in_executor(
-                    None, self._sync_spoolman_locations,
-                )
-            active_tray = int(ci["active_tray_id"])
+            active_tray = self._active_canvas_tray()
             self.status["canvas_info"] = {**ci, "active_tray_id": active_tray}
             self._single_spool_confirmed = False
             if active_tray != self._prev_active_tray_id:
