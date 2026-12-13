@@ -3,6 +3,7 @@ external API can never act on a printer, whatever its key allows."""
 
 import io
 import json
+import socket
 
 import pytest
 
@@ -182,6 +183,23 @@ def test_external_printer_list_exposes_state_only(monkeypatch):
 
 
 # ── Spoolman through the proxy is only as private as Spooler ─────────────────
+
+@pytest.mark.parametrize("target, adopted", [
+    ("/", True),
+    ("/ws", True),
+    ("/api/v1/spool", False),
+    ("/api/v1/filament?limit=5", False),
+    ("/api/v1/vendor", False),
+    ("/spoolman/api/v1/spool", False),
+])
+def test_combo_server_keeps_spoolman_off_spoolers_websocket(target, adopted):
+    client, server = socket.socketpair()
+    with client, server:
+        client.sendall(
+            f"GET {target} HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n".encode()
+        )
+        assert http_handler._looks_like_ws_upgrade(server) is adopted
+
 
 @pytest.mark.parametrize("path, status", [
     ("/api/v1/spool", 401), ("/api/v1/filament?limit=5", 401),

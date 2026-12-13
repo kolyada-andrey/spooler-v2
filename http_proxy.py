@@ -178,21 +178,21 @@ class ProxyMixin(HandlerBase):
                 # 3. Patch fetch/XHR so API/asset requests route via /spoolman/.
                 # 4. MutationObserver fixes dynamically-rendered <img> src attrs.
                 # 5. Unregister SW + clear its caches (wrong scope, bypasses our patches).
-                # Note: Spoolman's WebSocket live-push connections are not proxied —
-                # they will fail silently; all page data still loads via HTTP polling.
+                # Spoolman's live WebSockets are separate from Spooler's; reads use HTTP.
                 _patch = (
                     "<script>(function(){"
                     # Strip /spoolman prefix from URL before React Router initialises
                     "if(window.location.pathname.startsWith('/spoolman')){"
                     "history.replaceState(null,'',"
-                    "window.location.pathname.slice('/spoolman'.length)||'/');"
+                    "(window.location.pathname.slice('/spoolman'.length)||'/')+"
+                    "window.location.search+window.location.hash);"
                     "}"
                     # Intercept Home link clicks — reload via /spoolman/ so our script
                     # re-runs and React Router sees / correctly.
                     "document.addEventListener('click',function(e){"
                     "var el=e.target&&e.target.closest('a');"
                     "if(el&&(el.getAttribute('href')==='/'||el.pathname==='/')&&"
-                    "el.origin===location.origin){"
+                    "!el.search&&!el.hash&&el.origin===location.origin){"
                     "e.preventDefault();e.stopPropagation();"
                     "window.location.replace('/spoolman/');}},true);"
                     # Rewrite helper for fetch/XHR/img

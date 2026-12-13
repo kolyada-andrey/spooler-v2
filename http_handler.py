@@ -949,6 +949,13 @@ def _looks_like_ws_upgrade(sock, timeout: float = 1.0) -> bool:
     finally:
         sock.settimeout(None)
     head = data.split(b"\r\n\r\n", 1)[0].lower()
+    request_line = head.split(b"\r\n", 1)[0].split()
+    if len(request_line) > 1:
+        path = request_line[1].split(b"?", 1)[0]
+        # Spoolman listens on these URLs for its own resource events. Sending
+        # Spooler printer updates there makes the library repeatedly refetch.
+        if path.startswith((b"/api/v1/", b"/spoolman/api/v1/")):
+            return False
     return b"upgrade" in head and b"websocket" in head
 
 
