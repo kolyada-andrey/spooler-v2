@@ -1,0 +1,396 @@
+"""
+Stats, history, Spoolman-ledger, API-token and external-API routes.
+
+Mixin for http_handler.SPHandler; split out of http_handler.py unchanged.
+"""
+
+import http_common
+import logging
+from http_common import HandlerBase
+import api_tokens
+import asyncio
+import job_queue
+import slicer_upload
+import uploads
+import json
+import ledger
+import re
+import state
+import stats
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from features import is_enabled, requires_feature
+from persistence import load_history, snapshot_path, update_history_entry
+from spoolman import get_spool_index
+
+log = logging.getLogger(__name__)
+
+
+EXTERNAL_MAX_BODY = 16 * 1024  # the external API only ever takes a few bytes of JSON
+
+
+class ExternalRoutesMixin(HandlerBase):
+    def _stats_params(self):
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        one = lambda k: (q.get(k) or [""])[0].strip() or None
+        return one("from"), one("to"), one("printer")
+
+    def _ledger_changed(self) -> None:
+        ledger.kick()
+        loop = http_common.ws_loop()
+        if loop is not None:
+            asyncio.run_coroutine_threadsafe(
+                state.broadcast_to_browsers({"type": "ledger_update", **ledger.summary()}), loop)
+
+    @requires_feature("spoolman")
+    def _handle_ledger_list(self):
+        """Deductions not (yet) taken by Spoolman, plus recent ones that were
+        discarded, so it is visible when filament use wasn't counted."""
+        names = {p.id: p.name for p in state.printers.values()}
+        files = {e.get("id"): e.get("filename") for e in load_history()}
+        cutoff = time.time() - 30 * 86400
+        items = []
+        for e in ledger.all_entries():
+            keep = e["status"] in ledger.UNSENT or (e["status"] == "discarded" and e.get("created_at", 0) >= cutoff)
+            if not keep:
+                continue
+            items.append({**e, "printer_name": names.get(e.get("printer_id")) or e.get("location"),
+                          "filename": files.get(e.get("history_id"))})
+        items.sort(key=lambda x: x.get("created_at", 0), reverse=True)
+        self._json({"summary": ledger.summary(), "items": items})
+
+    @requires_feature("spoolman")
+    def _handle_ledger_action(self, action: str):
+        self._read_body()
+        rest = urllib.parse.unquote(self.path[len("/api/spoolman-ledger/"):].split("?")[0])
+        eid = rest[:-len("/retry")] if action == "retry" else rest
+        ok = ledger.retry_now(eid) if action == "retry" else (ledger.discard(eid, "Discarded by the user") or ledger.dismiss(eid))
+        if not ok:
+            self._json({"error": "No such deduction waiting to be sent"}, 404)
+            return
+        self._ledger_changed()
+        self._json({"ok": True})
+
+    def _handle_create_api_token(self):
+        try:
+            body = json.loads(self._read_body() or b"{}")
+            key, record = api_tokens.create(str(body.get("name", "")), str(body.get("scope", "read")))
+        except ValueError as e:
+            self._json({"error": str(e)}, 400)
+            return
+        except Exception:
+            self._json({"error": "Bad request"}, 400)
+            return
+        self._json({"key": key, "token": record})      # the only time the key is ever shown
+
+    def _apply_reference(self, entry_id: str, body) -> tuple:
+        """Shared by the browser and the external API: set one print's
+        reference number. Returns (status, payload)."""
+        if not isinstance(body, dict) or set(body) - {"reference"}:
+            return 400, {"error": "Only 'reference' can be changed"}
+        try:
+            fields = {"reference": stats.clean_reference(body.get("reference"))}
+        except ValueError as e:
+            return 400, {"error": str(e)}
+        if not entry_id or not update_history_entry(entry_id, fields):
+            return 404, {"error": "No such print"}
+        loop = http_common.ws_loop()
+        if loop is not None:
+            asyncio.run_coroutine_threadsafe(
+                state.broadcast_to_browsers({"type": "history_update", "id": entry_id, "fields": fields}),
+                loop,
+            )
+        return 200, {"ok": True, **fields}
+
+    @requires_feature("statistics")
+    def _handle_history_update(self):
+        """Edit the user-owned fields of one print. Only `reference` for now."""
+        entry_id = urllib.parse.unquote(self.path[len("/api/history/"):].split("?")[0])
+        try:
+            body = json.loads(self._read_body() or b"{}")
+        except Exception:
+            self._json({"error": "Bad request"}, 400)
+            return
+        code, payload = self._apply_reference(entry_id, body)
+        self._json(payload, code)
+
+    def _external_entry(self, entry: dict, query: dict) -> dict:
+        """One print for the external API, with spool names looked up in
+        Spoolman (when it's reachable) and the stored entry attached on request."""
+        index = get_spool_index() if entry.get("spools") and is_enabled("spoolman") else None
+        include = (query.get("include") or [""])[0].split(",")
+        return stats.public_entry(entry, spool_index=index, include_raw="raw" in include)
+
+    def _octoprint_auth(self) -> dict | None:
+        """The upload key a slicer sent (X-Api-Key, or Authorization: Bearer),
+        or None after answering 401/403/429."""
+        client = self.client_address[0]
+        if api_tokens.is_blocked(client):
+            self._json({"error": "Too many failed attempts, try again later"}, 429)
+            return None
+        header = self.headers.get("Authorization", "")
+        key = (self.headers.get("X-Api-Key") or "").strip() or (header[7:].strip() if header[:7].lower() == "bearer " else "")
+        owner = api_tokens.verify(key)
+        if owner is None:
+            api_tokens.record_failure(client)
+            self._json({"error": "Missing or invalid API key: make one with the scope 'upload' under Settings -> API access"}, 401)
+            return None
+        if owner["scope"] != "upload":
+            self._json({"error": "This key can't upload: make one with the scope 'upload'"}, 403)
+            return None
+        return owner
+
+    def _handle_octoprint(self, method: str) -> None:
+        """The two OctoPrint calls a slicer makes (slicer_upload.py)."""
+        path = urllib.parse.urlparse(self.path).path.rstrip("/")[len(slicer_upload.PREFIX):]
+        if not is_enabled("slicer_upload") or not is_enabled("job_queue"):
+            self._json({"error": "feature_disabled", "feature": "slicer_upload"}, 403)
+            return
+        owner = self._octoprint_auth()
+        if owner is None:
+            return
+        if method == "GET" and path in ("/api/version", "/api/server"):
+            self._json(slicer_upload.VERSION)
+        elif method == "POST" and path == "/api/files/local":
+            self._octoprint_upload(owner)
+        else:
+            self._json({"error": "Not found"}, 404)
+
+    def _octoprint_upload(self, owner: dict) -> None:
+        body = part = None
+        try:
+            length = int(self.headers.get("Content-Length", 0) or 0)
+            try:
+                # read the whole body first, even one we'll refuse: answering while the
+                # slicer is still sending makes it report a broken connection, not our reason
+                body = uploads.save_stream(self.rfile, length, "slicer-body")
+            except uploads.UploadError as e:
+                self.close_connection = True
+                self._json({"error": str(e)}, 413 if "too large" in str(e) else 400)
+                return
+            boundary = slicer_upload.boundary_of(self.headers.get("Content-Type", ""))
+            fields, found = slicer_upload.split_multipart(body, boundary, uploads.UPLOAD_DIR)
+            if found is None:
+                self._json({"error": "No file in the upload"}, 400)
+                return
+            filename, part = found
+            project, name = slicer_upload.project_and_name(filename, fields.get("path", ""))
+            name = uploads.sanitize_filename(name)
+            to_queue = slicer_upload.is_true(fields.get("print"))
+            job = job_queue.add_job(part, name, {
+                "printer_type": "auto", "project": project, "inbox": not to_queue,
+                "owner": f"{owner['name']} (slicer)",       # shows as "Added by OrcaSlicer (slicer)"
+            })
+            part = None                     # add_job moved it into the queue folder
+            log.info(f"[Queue] {name} sent from a slicer ({owner['name']})"
+                  f"{' into the queue' if to_queue else ' into the inbox'}")
+            self._json({"done": True, "files": {"local": {"name": name, "origin": "local",
+                                                          "refs": {"resource": f"/api/queue/{job['id']}"}}}}, 201)
+        except (slicer_upload.MultipartError, uploads.UploadError, job_queue.QueueError, ValueError) as e:
+            self._json({"error": str(e)}, 400)
+        except Exception as e:
+            log.warning(f"[Queue] upload from a slicer failed: {type(e).__name__}: {e}")
+            self._json({"error": f"Could not add to the queue: {e}"}, 500)
+        finally:
+            for leftover in (body, part):
+                if leftover is not None:
+                    leftover.unlink(missing_ok=True)
+
+    def _external_body(self) -> dict | None:
+        """The JSON object sent to the external API, or None after an error was sent."""
+        try:
+            length = int(self.headers.get("Content-Length", 0) or 0)
+        except ValueError:
+            self._json({"error": "Bad Content-Length"}, 400)
+            return None
+        if length > EXTERNAL_MAX_BODY:
+            self._json({"error": "Request body too large"}, 413)
+            return None
+        try:
+            body = json.loads(self.rfile.read(length) if length else b"{}")
+        except Exception:
+            body = None
+        if not isinstance(body, dict):
+            self._json({"error": "Bad request"}, 400)
+            return None
+        return body
+
+    def _handle_external(self, method: str) -> None:
+        self._cors = True
+        base = "/api/external/v1"
+        wanted = urllib.parse.unquote(urllib.parse.urlparse(self.path).path).rstrip("/")
+        # Print requests from outside go with the print_requests feature, not API access
+        # (as a slicer's upload goes with slicer_upload): a "requests" key is all they need.
+        asking = wanted == f"{base}/requests" or wanted.startswith(f"{base}/requests/")
+        if not asking and not is_enabled("external_api"):
+            self._json({"error": "feature_disabled", "feature": "external_api"}, 403)
+            return
+        client = self.client_address[0]
+        if api_tokens.is_blocked(client):
+            self._json({"error": "Too many failed attempts, try again later"}, 429)
+            return
+        header = self.headers.get("Authorization", "")
+        key = header[7:].strip() if header[:7].lower() == "bearer " else ""
+        owner = api_tokens.verify(key)
+        if owner is None:
+            api_tokens.record_failure(client)
+            body = json.dumps({"error": "Missing or invalid API key (send 'Authorization: Bearer <key>')"}).encode()
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Bearer realm="spooler"')
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        parsed = urllib.parse.urlparse(self.path)
+        path = urllib.parse.unquote(parsed.path).rstrip("/")
+        # Print requests (http_requests.py): a "requests" key is made to sit in a
+        # public page or a web shop, so it reaches nothing else.
+        if path == f"{base}/requests" or path.startswith(f"{base}/requests/"):
+            self._external_requests(method, owner["scope"], path[len(f"{base}/requests"):], self._external_body)
+            return
+        if owner["scope"] == "requests":
+            self._json({"error": "This key can only ask for prints"}, 403)
+            return
+        if owner["scope"] == "upload":
+            self._json({"error": "This key can only send files to the queue"}, 403)
+            return
+        q = urllib.parse.parse_qs(parsed.query)
+        one = lambda k: (q.get(k) or [""])[0].strip() or None
+        m = re.fullmatch(re.escape(base) + r"/history/([0-9a-f]{32})(/picture)?", path)
+
+        if method not in ("GET", "PATCH"):              # POST is only for asking for prints, above
+            self._json({"error": "Not found"}, 404)
+            return
+        if method == "PATCH":
+            if not m or m.group(2):
+                self._json({"error": "Not found"}, 404)
+                return
+            if owner["scope"] != "write":
+                self._json({"error": "This key is read-only"}, 403)
+                return
+            changes = self._external_body()
+            if changes is None:
+                return
+            code, payload = self._apply_reference(m.group(1), changes)
+            self._json(payload, code)
+            return
+
+        if path == base:
+            self._json({"name": "Spooler external API", "version": 1, "scope": owner["scope"],
+                        "endpoints": ["GET /history", "GET /history/{id}", "GET /history/{id}/picture",
+                                      "PATCH /history/{id}", "GET /stats", "GET /printers",
+                                      "POST /requests", "POST /requests/{token}/files", "GET /requests/{token}"]})
+        elif path == f"{base}/history":
+            try:
+                limit = min(500, max(1, int(one("limit") or 50)))
+                offset = max(0, int(one("offset") or 0))
+            except ValueError:
+                self._json({"error": "limit and offset must be numbers"}, 400)
+                return
+            result = one("result")
+            if result not in (None, "complete", "cancelled", "error"):
+                self._json({"error": "result must be complete, cancelled or error"}, 400)
+                return
+            order = one("order")
+            if order not in (None, "asc", "desc"):
+                self._json({"error": "order must be asc or desc"}, 400)
+                return
+            try:
+                rows = stats.query_history(load_history(), one("from"), one("to"), one("printer"),
+                                           one("q"), one("reference"), result, one("ended_after"),
+                                           oldest_first=(order == "asc"))
+            except ValueError as e:
+                self._json({"error": str(e)}, 400)
+                return
+            page = rows[offset:offset + limit]
+            self._json({"total": len(rows), "limit": limit, "offset": offset,
+                        "items": [self._external_entry(e, q) for e in page]})
+        elif path == f"{base}/printers":
+            items = []
+            for p in state.printers.values():
+                d = p.to_dict()
+                items.append({
+                    "id": p.id, "name": p.name, "type": p.printer_type,
+                    "connected": p.connected, "state": d.get("state"),
+                    "trays": [{
+                        "tray_id": t.get("tray_id"),
+                        "spool_id": t.get("spool_id"),
+                        "name": t.get("name"),
+                        "material": t.get("material"),
+                        "vendor": t.get("vendor"),
+                        "color_hex": t.get("color_hex"),
+                        "remaining_g": t.get("remaining_g"),
+                        "total_g": t.get("total_g"),
+                        "remaining_pct": t.get("remaining_pct"),
+                        "archived": t.get("archived"),
+                        "stale": t.get("stale"),
+                        "status": t.get("link_status", "unlinked"),
+                    } for t in (d.get("tray_spools") or [])],
+                })
+            self._json({"items": items})
+        elif path == f"{base}/stats":
+            self._json(stats.compute_stats(load_history(), one("from"), one("to"), one("printer")))
+        elif m:
+            entry = next((e for e in load_history() if e.get("id") == m.group(1)), None)
+            if entry is None:
+                self._json({"error": "No such print"}, 404)
+            elif not m.group(2):
+                self._json(self._external_entry(entry, q))
+            else:
+                picture = snapshot_path(m.group(1)) if entry.get("snapshot") else None
+                try:
+                    data = picture.read_bytes() if picture else None
+                except OSError:
+                    data = None
+                if data is None:
+                    self._json({"error": "No picture for that print"}, 404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "private, max-age=86400")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                self.wfile.write(data)
+        else:
+            self._json({"error": "Not found"}, 404)
+
+    @requires_feature("statistics")
+    def _handle_stats(self):
+        lo, hi, printer = self._stats_params()
+        self._json(stats.compute_stats(load_history(), lo, hi, printer))
+
+    @requires_feature("statistics")
+    def _handle_history_csv(self):
+        lo, hi, printer = self._stats_params()
+        data = stats.history_csv(load_history(), lo, hi, printer)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/csv; charset=utf-8")
+        self.send_header("Content-Disposition", 'attachment; filename="spooler-history.csv"')
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    @requires_feature("print_snapshot")
+    def _handle_snapshot(self):
+        entry_id = urllib.parse.unquote(self.path[len("/api/snapshot/"):].split("?")[0])
+        path = snapshot_path(entry_id)
+        try:
+            data = path.read_bytes() if path else None
+        except OSError:
+            data = None
+        if data is None:
+            self._json({"error": "No picture for that print"}, 404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "private, max-age=86400")
+        self.end_headers()
+        self.wfile.write(data)

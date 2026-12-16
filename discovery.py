@@ -4,8 +4,11 @@ UDP broadcast discovery for Elegoo printers.
 
 import concurrent.futures
 import json
+import logging
 import socket
 import time
+
+log = logging.getLogger(__name__)
 
 DISCOVERY_PORT = 3000
 MQTT_PORT      = 1883
@@ -83,10 +86,10 @@ def discover_printers(timeout: float = 3.0) -> list:
                     found.append(info)
                 except Exception:
                     pass
-            except socket.timeout:
+            except TimeoutError:
                 break
     except Exception as e:
-        print(f"[Discovery] Error: {e}")
+        log.warning(f"[Discovery] Error: {e}")
     finally:
         if sock:
             try:

@@ -5,14 +5,18 @@ import json
 import pytest
 
 import features
+from config import set as config_set
 from features import FeatureError, is_enabled, on_change, requires_feature, set_enabled
 
 
-def test_all_registered_features_default_on():
-    # Every feature currently registered defaults on -- matches current
-    # real-world behavior (all four already work with no configuration).
+# Features that must be switched on deliberately (they open Spooler to other programs).
+DEFAULT_OFF = {"external_api", "slicer_upload", "spaghetti_detection", "dataset_collection", "update_check", "job_queue", "advanced_control",
+               "print_requests", "telegram_commands"}
+
+
+def test_all_registered_features_default_on_except_the_opt_in_ones():
     for key in features.FEATURES:
-        assert is_enabled(key) is True
+        assert is_enabled(key) is (key not in DEFAULT_OFF), key
 
 
 def test_is_enabled_rejects_unknown_key():
@@ -90,7 +94,7 @@ def test_describe_all_shape():
     keys = {e["key"] for e in entries}
     assert keys == set(features.FEATURES)
     for e in entries:
-        assert set(e) == {"key", "name", "description", "enabled", "locked", "missing", "risky", "requires"}
+        assert set(e) == {"key", "name", "description", "enabled", "locked", "lock_reason", "missing", "risky", "requires"}
 
 
 # ── requires_feature decorator ───────────────────────────────────────────────
@@ -155,3 +159,17 @@ def test_http_handler_gated_methods_reference_real_features():
     for name in gated:
         key = getattr(http_handler.SPHandler, name)._feature_gate
         assert key in features.FEATURES, f"{name} is gated on unknown feature {key!r}"
+
+
+# ── mqtt_integration flag (renamed from mqtt_bridge, 2026-11-27) ─────────────
+
+def test_mqtt_integration_enabled_by_default_but_missing_without_broker_url():
+    byk = {f["key"]: f for f in features.describe_all()}
+    assert byk["mqtt_integration"]["enabled"] is True
+    assert byk["mqtt_integration"]["missing"] is True  # no mqtt.url configured yet
+
+
+def test_mqtt_integration_missing_clears_once_mqtt_url_is_set():
+    config_set("mqtt.url", "mqtt://192.168.1.60:1883")
+    byk = {f["key"]: f for f in features.describe_all()}
+    assert byk["mqtt_integration"]["missing"] is False

@@ -3,6 +3,8 @@ File-backed persistence: printers list, print history, filament utilities.
 """
 
 import json
+import logging
+import re
 import math
 import os
 import tempfile
@@ -50,9 +52,8 @@ def dump_raw_message(printer_id: str, source: str, raw) -> None:
         text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
         line = json.dumps({"ts": time.time(), "source": source, "raw": text})
         path = RAW_DIR / f"{printer_id}.ndjson"
-        with _RAW_LOCK:
-            with open(path, "a") as f:
-                f.write(line + "\n")
+        with _RAW_LOCK, open(path, "a") as f:
+            f.write(line + "\n")
     except Exception:
         pass
 
@@ -77,14 +78,21 @@ def filament_mm_to_grams(mm: float, density: float = FILAMENT_DENSITY) -> float:
     return round(vol_cm3 * density, 1)
 
 
-def _atomic_write(path: Path, text: str) -> None:
+log = logging.getLogger(__name__)
+
+
+def _atomic_write(path: Path, text: "str | bytes", mode: int | None = None) -> None:
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "wb" if isinstance(text, (bytes, bytearray)) else "w") as f:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_name, path)
+        if mode is not None:
+            os.chmod(path, mode)
+        log.debug("[Persistence] %s (%d bytes)", path.name,
+                  len(text.encode() if isinstance(text, str) else text))
     except Exception:
         try:
             os.unlink(tmp_name)
@@ -101,11 +109,12 @@ def save_printers(printers: dict) -> None:
             "name":         p.name,
             "printer_type": p.printer_type,
             "access_code":  p.access_code,
+            "auto_light":   bool(getattr(p, "auto_light", False)),
         }
         for p in printers.values()
     ]
     with _PRINTERS_LOCK:
-        _atomic_write(PRINTERS_FILE, json.dumps(data, indent=2))
+        _atomic_write(PRINTERS_FILE, json.dumps(data, indent=2), mode=0o600)  # contains access_code
 
 
 def load_printers() -> list:
@@ -127,24 +136,119 @@ def load_history() -> list:
 
 
 def load_tray_map() -> dict:
+    return load_tray_links()[0]
+
+
+def load_tray_links() -> tuple[dict, dict]:
+    """Load spool IDs and the subset pinned by an explicit CC2 slot assignment."""
     try:
-        return json.loads(TRAY_MAP_FILE.read_text())
+        stored = json.loads(TRAY_MAP_FILE.read_text())
     except (FileNotFoundError, json.JSONDecodeError):
-        return {}
+        return {}, {}
+    tray_map: dict = {}
+    manual_links: dict = {}
+    if not isinstance(stored, dict):
+        return tray_map, manual_links
+    for pid, slots in stored.items():
+        if not isinstance(slots, dict):
+            continue
+        tray_map[pid] = {}
+        for key, link in slots.items():
+            if type(link) is int:
+                tray_map[pid][key] = link
+            elif isinstance(link, dict) and type(link.get("manual_spool_id")) is int:
+                spool_id = link["manual_spool_id"]
+                tray_map[pid][key] = spool_id
+                manual_links.setdefault(pid, {})[key] = spool_id
+    return tray_map, manual_links
 
 
-def save_tray_map(tray_map: dict) -> None:
+def save_tray_map(tray_map: dict, manual_links: dict | None = None) -> None:
     with _TRAY_MAP_LOCK:
-        _atomic_write(TRAY_MAP_FILE, json.dumps(tray_map, indent=2))
+        pins = manual_links or {}
+        stored = {
+            pid: {key: {"manual_spool_id": spool_id} if pins.get(pid, {}).get(key) == spool_id else spool_id
+                  for key, spool_id in tuple(slots.items())}
+            for pid, slots in tuple(tray_map.items())
+        }
+        _atomic_write(TRAY_MAP_FILE, json.dumps(stored, indent=2))
 
 
 def append_history(entry: dict) -> None:
+    dropped = []
     with _HISTORY_LOCK:
         history = load_history()
         history.append(entry)
         if len(history) > HISTORY_MAX_ENTRIES:
+            dropped = history[:-HISTORY_MAX_ENTRIES]
             history = history[-HISTORY_MAX_ENTRIES:]
         _atomic_write(HISTORY_FILE, json.dumps(history, indent=2))
+    # The pictures of entries that just fell off the end go with them, so
+    # snapshots/ can't grow past what the history itself holds.
+    delete_snapshots([e.get("id") for e in dropped if e.get("snapshot")])
+
+
+def update_history_entry(entry_id: str, fields: dict) -> bool:
+    """Merge `fields` into the history entry with this id. False if it's gone
+    (e.g. trimmed in the meantime)."""
+    with _HISTORY_LOCK:
+        history = load_history()
+        for e in history:
+            if e.get("id") == entry_id:
+                e.update(fields)
+                _atomic_write(HISTORY_FILE, json.dumps(history, indent=2))
+                return True
+    return False
+
+
+# ── Print snapshots (one picture per finished print, T13) ────────────────────
+
+_SNAPSHOT_ID = re.compile(r"^[0-9a-f]{32}$")
+
+
+def snapshot_dir() -> Path:
+    return DATA_DIR / "snapshots"
+
+
+def snapshot_path(entry_id: str) -> Path | None:
+    """Where this entry's picture lives, or None if the id isn't a plain
+    32-hex history id (never lets a request name an arbitrary path)."""
+    if not isinstance(entry_id, str) or not _SNAPSHOT_ID.match(entry_id):
+        return None
+    return snapshot_dir() / f"{entry_id}.jpg"
+
+
+def save_snapshot(entry_id: str, jpeg: bytes) -> bool:
+    path = snapshot_path(entry_id)
+    if path is None or not jpeg:
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write(path, jpeg)
+    return True
+
+
+def delete_snapshots(entry_ids) -> None:
+    for entry_id in entry_ids:
+        path = snapshot_path(entry_id) if entry_id else None
+        if path is not None:
+            path.unlink(missing_ok=True)
+
+
+def cleanup_orphan_snapshots() -> int:
+    """Remove pictures whose history entry no longer exists (startup)."""
+    folder = snapshot_dir()
+    if not folder.is_dir():
+        return 0
+    keep = {e.get("id") for e in load_history()}
+    removed = 0
+    for f in folder.iterdir():
+        if f.suffix == ".jpg" and f.stem not in keep:
+            f.unlink(missing_ok=True)
+            removed += 1
+        elif f.suffix != ".jpg":
+            f.unlink(missing_ok=True)   # leftover temp files
+            removed += 1
+    return removed
 
 
 def migrate_history_ids() -> None:
@@ -152,17 +256,18 @@ def migrate_history_ids() -> None:
     that predates it (added alongside end_state/stop_reason/etc.). Safe to
     call on every startup — a no-op once every entry already has one.
 
-    Deliberately called outside append_history's lock (load_history() here
-    does a plain read, the write below takes _HISTORY_LOCK on its own) —
-    threading.Lock isn't reentrant, so nesting this inside an already-held
-    _HISTORY_LOCK would deadlock.
+    The read and the write happen under one hold of _HISTORY_LOCK so no
+    append can slip in between them and be overwritten. load_history() does
+    not take the lock itself, so calling it while holding it is fine; just
+    don't call this from code that already holds _HISTORY_LOCK (the lock isn't
+    reentrant).
     """
-    history = load_history()
-    changed = False
-    for entry in history:
-        if "id" not in entry:
-            entry["id"] = uuid.uuid4().hex
-            changed = True
-    if changed:
-        with _HISTORY_LOCK:
+    with _HISTORY_LOCK:
+        history = load_history()
+        changed = False
+        for entry in history:
+            if "id" not in entry:
+                entry["id"] = uuid.uuid4().hex
+                changed = True
+        if changed:
             _atomic_write(HISTORY_FILE, json.dumps(history, indent=2))

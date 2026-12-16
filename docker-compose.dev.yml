@@ -14,6 +14,7 @@ services:
     network_mode: host
     environment:
       SPOOLMAN_PORT: "7912"
+      TZ: Europe/Minsk
     volumes:
       - spoolman_data:/home/app/.local/share/spoolman
     restart: unless-stopped
@@ -26,6 +27,7 @@ services:
         required: false
     environment:
       DATA_DIR: /data
+      TZ: Europe/Minsk
     volumes:
       - spooler_data:/data
     depends_on:

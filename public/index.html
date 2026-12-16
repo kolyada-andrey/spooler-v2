@@ -11,7 +11,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-title" content="Spooler" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <link rel="stylesheet" href="style.css?v=36" />
+  <link rel="stylesheet" href="style.css?v=158" />
 </head>
 <body>
   <header>
@@ -42,11 +42,18 @@
   <div class="app-body">
 
   <nav class="sidenav">
-    <button id="btn-history" class="sidenav-item" title="Filament history">
+    <button id="btn-home" class="sidenav-item active" title="Printers">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-        <circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>
+        <rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/>
+        <rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>
       </svg>
-      <span>History</span>
+      <span>Printers</span>
+    </button>
+    <button id="btn-stats" class="sidenav-item" title="Statistics and print history">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+        <line x1="6" y1="20" x2="6" y2="11"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="18" y1="20" x2="18" y2="14"/>
+      </svg>
+      <span>Stats</span>
     </button>
     <button id="btn-spools" class="sidenav-item" title="Filament spools (Reel)">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -55,6 +62,29 @@
         <line x1="2" y1="12" x2="8" y2="12"/><line x1="16" y1="12" x2="22" y2="12"/>
       </svg>
       <span>Spools</span>
+      <span id="spools-badge" class="nav-badge" hidden aria-label="Filament deductions need attention"></span>
+    </button>
+    <button id="btn-service" class="sidenav-item" title="Service logbook and reminders">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>
+      </svg>
+      <span>Service</span>
+      <span id="service-badge" class="nav-badge" hidden aria-label="Service is due"></span>
+    </button>
+    <button id="btn-queue" class="sidenav-item" title="Print queue">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/>
+        <line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>
+      </svg>
+      <span>Queue</span>
+      <span id="queue-badge" class="nav-badge" hidden aria-label="A job is ready to start"></span>
+    </button>
+    <button id="btn-requests" class="sidenav-item" title="Print requests" style="display:none">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M20.6 6.6a5 5 0 0 0-7.1 0L12 8.1l-1.5-1.5a5 5 0 0 0-7.1 7.1L12 22.3l8.6-8.6a5 5 0 0 0 0-7.1z"/>
+      </svg>
+      <span>Requests</span>
+      <span id="requests-badge" class="nav-badge" hidden aria-label="New print requests"></span>
     </button>
     <a id="btn-slicer" class="sidenav-item" title="Open slicer" target="_blank" rel="noopener" hidden>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -70,7 +100,14 @@
       </svg>
       <span>Settings</span>
     </button>
+    <div id="sidebar-buttons"></div>
     <div class="sidenav-spacer"></div>
+    <button id="signed-in-as" class="sidenav-item sidenav-user" title="Me: your profile, devices and prints" style="display:none">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>
+      </svg>
+      <span id="signed-in-as-name"></span>
+    </button>
     <button id="btn-signout-nav" class="sidenav-item sidenav-item-signout" title="Sign out">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
         <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
@@ -154,33 +191,44 @@
     </div>
   </div>
 
-  <!-- History panel -->
-  <div id="panel-history" class="side-panel">
+  <!-- Statistics panel -->
+  <div id="panel-stats" class="side-panel page stats-panel">
     <div class="side-panel-header">
       <div class="title-row">
-        <h3>Filament History</h3>
-        <div class="history-totals" id="history-totals"></div>
-        <button id="btn-history-close" class="btn btn-secondary btn-sm">Close</button>
+        <h3>Stats &amp; history</h3>
+        <a id="btn-stats-csv" class="btn btn-secondary btn-sm" href="#" download title="Download the history as a spreadsheet (CSV)">Export CSV</a>
+        <button id="btn-stats-close" class="btn btn-secondary btn-sm">Close</button>
       </div>
     </div>
     <div class="side-panel-body">
-      <table class="history-table" id="history-table">
-        <thead>
-          <tr>
-            <th>Date</th>
-            <th>Printer</th>
-            <th>File</th>
-            <th>Filament</th>
-            <th>Time</th>
-          </tr>
-        </thead>
-        <tbody id="history-tbody"></tbody>
-      </table>
-      <p id="history-empty" style="display:none;text-align:center;color:var(--text-muted);padding:40px">No prints logged yet.</p>
+      <div class="stats-tabs seg" id="stats-tabs" role="tablist">
+        <button type="button" data-tab="overview" class="active">Overview</button>
+        <button type="button" data-tab="prints">Prints</button>
+      </div>
+      <div id="stats-filterbar">
+        <div class="stats-filters">
+          <div class="seg" id="stats-range" role="group" aria-label="Period">
+            <button type="button" data-range="7">7 days</button>
+            <button type="button" data-range="30" class="active">30 days</button>
+            <button type="button" data-range="365">12 months</button>
+            <button type="button" data-range="all">All</button>
+            <button type="button" data-range="custom">Custom</button>
+          </div>
+          <select id="stats-printer" aria-label="Printer"><option value="">All printers</option></select>
+          <input type="search" id="stats-search" placeholder="Search file, reference, project" aria-label="Search prints" hidden />
+        </div>
+        <div class="stats-custom" id="stats-custom" hidden>
+          <label>From <input type="date" id="stats-from" /></label>
+          <label>To <input type="date" id="stats-to" /></label>
+        </div>
+      </div>
+      <div id="stats-body" class="stats-body"></div>
+      <div id="prints-body" class="prints-body" hidden></div>
+      <div id="print-detail" class="print-detail" hidden></div>
     </div>
   </div>
   <!-- Spools panel -->
-  <div id="panel-spools" class="side-panel">
+  <div id="panel-spools" class="side-panel page">
     <div class="side-panel-header">
       <div class="title-row">
         <h3>Filament Spools</h3>
@@ -193,19 +241,53 @@
           </svg>
           Add Spool
         </button>
-        <button id="btn-import-filaments" class="btn btn-secondary btn-sm" title="Import Elegoo filament catalogue from SpoolmanDB">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
-          </svg>
-          Import Elegoo
-        </button>
         <a id="btn-spoolman-ui" href="#" target="_blank" class="btn btn-secondary btn-sm" title="Open Spoolman web UI">Spoolman UI</a>
       </div>
     </div>
     <div class="side-panel-body">
+      <div id="ledger-card" class="ledger-card" hidden></div>
+      <div id="spools-filters" class="spools-filters" hidden></div>
       <div id="spools-list"></div>
       <p id="spools-empty" style="display:none;text-align:center;color:var(--text-muted);padding:40px">No spools yet. Click <strong>Add Spool</strong> to get started.</p>
     </div>
+  </div>
+
+  <!-- Service panel -->
+  <div id="panel-service" class="side-panel page">
+    <div class="side-panel-header">
+      <div class="title-row">
+        <h3>Service</h3>
+        <button id="btn-service-close" class="btn btn-secondary btn-sm">Close</button>
+      </div>
+    </div>
+    <div class="side-panel-body" id="service-body"></div>
+  </div>
+
+  <!-- Queue panel -->
+  <div id="panel-me" class="side-panel page">
+    <div class="side-panel-header">
+      <div class="title-row"><h3>Me</h3></div>
+    </div>
+    <div class="side-panel-body" id="me-body"></div>
+  </div>
+
+  <div id="panel-queue" class="side-panel page">
+    <div class="side-panel-header">
+      <div class="title-row">
+        <h3>Queue</h3>
+        <button id="btn-queue-close" class="btn btn-secondary btn-sm">Close</button>
+      </div>
+    </div>
+    <div class="side-panel-body" id="queue-body"></div>
+  </div>
+
+  <div id="panel-requests" class="side-panel page requests-panel">
+    <div class="side-panel-header">
+      <div class="title-row">
+        <h3>Print requests</h3>
+      </div>
+    </div>
+    <div class="side-panel-body" id="requests-body"></div>
   </div>
 
   <div id="panel-backdrop" class="panel-backdrop"></div>
@@ -214,6 +296,20 @@
   <div id="modal-files" class="modal">
     <div class="modal-box modal-box-wide">
       <h3 id="files-modal-title">Files</h3>
+      <div id="files-upload" class="files-upload">
+        <input type="file" id="files-upload-input" accept=".gcode,.gco,.bgcode" style="display:none" />
+        <div id="files-dropzone" class="files-dropzone">
+          <div class="files-upload-row">
+            <button id="btn-files-upload" class="btn btn-primary btn-sm">Upload</button>
+            <label class="files-upload-start"><input type="checkbox" id="files-upload-start" /> Start print after upload</label>
+          </div>
+          <span id="files-upload-hint" class="files-upload-hint">or drop a .gcode file here</span>
+        </div>
+        <div id="files-upload-progress" class="files-upload-progress" style="display:none">
+          <div id="files-upload-bar" class="files-upload-bar"></div>
+          <span id="files-upload-status"></span>
+        </div>
+      </div>
       <div id="files-loading" class="files-loading">Loading…</div>
       <div id="files-list"></div>
       <div class="modal-actions">
@@ -277,6 +373,11 @@
             </div>
           </div>
         </div>
+      </div>
+      <div id="print-opts-canvas" class="print-opts-group" style="display:none">
+        <div class="print-opts-group-label">Filament (Canvas)</div>
+        <div id="print-opts-canvas-rows" class="print-canvas-rows"></div>
+        <p id="print-opts-canvas-warn" class="print-canvas-warn" style="display:none"></p>
       </div>
       <div class="modal-actions">
         <button id="btn-print-opts-cancel" class="btn btn-secondary">Cancel</button>
@@ -369,77 +470,152 @@
   <!-- Footer -->
   <footer class="app-footer">
     <span class="footer-brand">Spooler v2</span>
-    <button id="version-badge" class="footer-version" title="Release notes">v…</button>
+    <a id="auth-warning" class="footer-warning" href="#" hidden
+       title="Login is switched off (AUTH_ENABLED=false): anyone on your network can use Spooler, including features that need login.">⚠ Login is off</a>
+    <span class="footer-right">
+      <span id="update-notice" class="update-notice" hidden></span>
+      <button id="btn-report-problem" class="footer-version report-btn" title="Report a bug"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:5px"><path d="M8 2l1.9 1.9M16 2l-1.9 1.9"/><path d="M9 7.1V6a3 3 0 0 1 6 0v1.1"/><path d="M12 20a6 6 0 0 1-6-6v-3a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v3a6 6 0 0 1-6 6z"/><path d="M12 20v-9M6.5 13H2M17.5 13H22M6 18l-2.5 2M18 18l2.5 2M6 9L3.5 7M18 9l2.5-2"/></svg>Report bug</button>
+      <button id="version-badge" class="footer-version" title="Release notes">v…</button>
+    </span>
   </footer>
+
+  <!-- Report problem modal -->
+  <div id="modal-report" class="modal">
+    <div class="modal-box modal-box-wide">
+      <h3>Report a bug</h3>
+      <p class="report-desc">Describe the problem and Spooler opens a new GitHub issue with your description, version and diagnostics filled in. Nothing is sent until you press Submit on GitHub. IP addresses, serial numbers, names and access codes are removed from the diagnostics — read through them first.</p>
+      <label id="report-printer-row" class="report-label" hidden>Which printer?
+        <select id="report-printer"></select>
+      </label>
+      <label class="report-label">Title
+        <input id="report-title" type="text" maxlength="120" placeholder="Short summary" />
+      </label>
+      <label class="report-label">What happened? What did you expect?
+        <textarea id="report-desc" class="report-text" rows="4" placeholder="Describe the problem and how to reproduce it"></textarea>
+      </label>
+      <label class="report-label">Diagnostics (attached to the issue, shortened if needed)</label>
+      <textarea id="report-diag" class="report-diag" readonly spellcheck="false">Loading…</textarea>
+      <div class="modal-actions">
+        <button id="btn-report-copy" class="btn btn-secondary btn-sm">Copy diagnostics</button>
+        <button id="btn-report-download" class="btn btn-secondary btn-sm">Download</button>
+        <button id="btn-report-github" class="btn btn-primary btn-sm">Open GitHub issue</button>
+        <button id="btn-report-close" class="btn btn-secondary">Close</button>
+      </div>
+    </div>
+  </div>
 
   <!-- Settings modal -->
   <div id="modal-app-settings" class="modal">
-    <div class="modal-box">
+    <div class="modal-box settings-modal">
       <!-- Main settings menu -->
       <div id="settings-menu">
         <h3>Settings</h3>
         <div class="settings-menu-list">
-          <button class="settings-menu-item" id="btn-settings-goto-password">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>
-            </svg>
-            <span>Change password</span>
-            <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18l6-6-6-6"/></svg>
-          </button>
-          <button class="settings-menu-item" id="btn-settings-goto-printers">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M2 7h20"/><path d="M5 7v12"/><path d="M19 7v12"/>
-              <rect x="9" y="3" width="6" height="5" rx="1"/>
-              <path d="M12 8v4"/><path d="M10 12h4"/>
-              <path d="M8 16h8"/><path d="M3 19h18"/>
-            </svg>
-            <span>Printers</span>
-            <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18l6-6-6-6"/></svg>
-          </button>
-          <button class="settings-menu-item" id="btn-settings-goto-notifications">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>
-            </svg>
-            <span>Notifications</span>
-            <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18l6-6-6-6"/></svg>
-          </button>
-          <button class="settings-menu-item" id="btn-settings-goto-backup">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-              <polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
-            </svg>
-            <span>Backup</span>
-            <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18l6-6-6-6"/></svg>
-          </button>
-          <button class="settings-menu-item" id="btn-settings-goto-features">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3"/>
-              <circle cx="4" cy="12" r="2"/><circle cx="12" cy="10" r="2"/><circle cx="20" cy="14" r="2"/>
-            </svg>
-            <span>Features</span>
-            <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18l6-6-6-6"/></svg>
-          </button>
-          <button class="settings-menu-item" id="btn-settings-goto-integrations">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/>
-              <path d="M20 4 8.12 15.88M14.47 14.48 20 20M8.12 8.12 12 12"/>
-            </svg>
-            <span>Integrations</span>
-            <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18l6-6-6-6"/></svg>
-          </button>
-          <div class="settings-menu-item settings-toggle-row">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>
-            </svg>
-            <span>Light mode</span>
-            <label class="toggle-switch" style="margin-left:auto">
-              <input type="checkbox" id="toggle-light-mode" />
-              <span class="toggle-slider"></span>
-            </label>
+          <div class="settings-group">
+            <div class="settings-group-title">Account &amp; access</div>
+            <button class="settings-menu-item" id="btn-settings-goto-password">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+              </svg>
+              <span>Change password</span>
+              <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18l6-6-6-6"/></svg>
+            </button>
+            <button class="settings-menu-item" id="btn-settings-goto-users" style="display:none">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/>
+              </svg>
+              <span>Users and roles</span>
+              <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18l6-6-6-6"/></svg>
+            </button>
+          </div>
+          <div class="settings-group">
+            <div class="settings-group-title">Printers &amp; alerts</div>
+            <button class="settings-menu-item" id="btn-settings-goto-printers">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M2 7h20"/><path d="M5 7v12"/><path d="M19 7v12"/>
+                <rect x="9" y="3" width="6" height="5" rx="1"/>
+                <path d="M12 8v4"/><path d="M10 12h4"/>
+                <path d="M8 16h8"/><path d="M3 19h18"/>
+              </svg>
+              <span>Printers</span>
+              <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18l6-6-6-6"/></svg>
+            </button>
+            <button class="settings-menu-item" id="btn-settings-goto-buttons" style="display:none">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <polygon points="13,2 3,14 12,14 11,22 21,10 12,10"/>
+              </svg>
+              <span>Webhook buttons</span>
+              <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18l6-6-6-6"/></svg>
+            </button>
+            <button class="settings-menu-item" id="btn-settings-goto-notifications">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>
+              </svg>
+              <span>Notifications</span>
+              <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18l6-6-6-6"/></svg>
+            </button>
+          </div>
+          <div class="settings-group">
+            <div class="settings-group-title">System</div>
+            <button class="settings-menu-item" id="btn-settings-goto-backup">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
+              </svg>
+              <span>Backup</span>
+              <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18l6-6-6-6"/></svg>
+            </button>
+            <button class="settings-menu-item" id="btn-settings-goto-integrations">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/>
+                <path d="M20 4 8.12 15.88M14.47 14.48 20 20M8.12 8.12 12 12"/>
+              </svg>
+              <span>Services and data</span>
+              <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18l6-6-6-6"/></svg>
+            </button>
+            <button class="settings-menu-item" id="btn-settings-goto-api">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.78 7.78 5.5 5.5 0 0 1 7.78-7.78zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/>
+              </svg>
+              <span>API access</span>
+              <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18l6-6-6-6"/></svg>
+            </button>
+            <button class="settings-menu-item" id="btn-settings-goto-features">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3"/>
+                <circle cx="4" cy="12" r="2"/><circle cx="12" cy="10" r="2"/><circle cx="20" cy="14" r="2"/>
+              </svg>
+              <span>Features</span>
+              <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18l6-6-6-6"/></svg>
+            </button>
+          </div>
+          <div class="settings-group">
+            <div class="settings-group-title">Appearance</div>
+            <div class="settings-menu-item settings-toggle-row">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>
+              </svg>
+              <span>Light mode</span>
+              <label class="toggle-switch" style="margin-left:auto">
+                <input type="checkbox" id="toggle-light-mode" />
+                <span class="toggle-slider"></span>
+              </label>
+            </div>
           </div>
         </div>
+      </div>
+      <!-- Webhook buttons sub-page -->
+      <div id="settings-buttons" style="display:none">
+        <div class="settings-subpage-header">
+          <button id="btn-settings-back-buttons" class="settings-back-btn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 18l-6-6 6-6"/></svg>
+          </button>
+          <h3>Webhook buttons</h3>
+        </div>
+        <p class="me-note">Buttons send an HTTP request when pressed — for example a Home Assistant webhook that toggles the smart plug powering a printer. Every press is logged. Up to 10 global buttons and 3 per printer.</p>
+        <div id="settings-button-list"></div>
         <div class="modal-actions">
-          <button id="btn-app-settings-cancel" class="btn btn-secondary">Close</button>
+          <button id="btn-settings-add-button" class="btn btn-primary">Add button</button>
         </div>
       </div>
       <!-- Printers sub-page -->
@@ -497,6 +673,19 @@
           <input id="settings-edit-access-code" type="password" placeholder="12345" maxlength="64" />
           <span class="input-hint">Found on the printer under Settings → Network.</span>
         </label>
+        <div id="settings-edit-options" class="printer-options" style="display:none">
+          <div class="feature-group-title">Options</div>
+          <div id="settings-edit-autolight-label" class="notif-row option-row" data-option-for="cc1 cc2">
+            <div class="notif-info">
+              <span class="notif-label">Automatic light</span>
+              <span class="notif-desc">On when a print starts, off when it ends</span>
+            </div>
+            <label class="toggle-switch">
+              <input id="settings-edit-autolight" type="checkbox" />
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+        </div>
         <div class="modal-actions">
           <button id="btn-settings-printer-remove" class="btn btn-danger" style="display:none">Remove</button>
           <button id="btn-settings-printer-save" class="btn btn-primary">Save</button>
@@ -511,7 +700,30 @@
           <h3>Notifications</h3>
         </div>
         <div class="notif-list">
-
+          <details class="notif-group" id="notif-channels-group">
+            <summary>
+              <span class="notif-group-text"><strong>Shared channels</strong><small>Browser push, ntfy, Telegram, Discord, webhook</small></span>
+              <span id="notif-channels-summary" class="notif-group-pill"></span>
+              <svg class="notif-group-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M9 18l6-6-6-6"/></svg>
+            </summary>
+            <div id="notif-channels"></div>
+          </details>
+          <details class="notif-group" id="notif-mychannels-group" style="display:none">
+            <summary>
+              <span class="notif-group-text"><strong>My channels</strong><small>Your own ntfy, Telegram, Discord or webhook</small></span>
+              <span id="notif-mychannels-summary" class="notif-group-pill"></span>
+              <svg class="notif-group-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M9 18l6-6-6-6"/></svg>
+            </summary>
+            <div id="notif-mychannels"></div>
+          </details>
+          <div class="feature-group-title">Events</div>
+          <details class="notif-group notif-group-events" id="notif-evgroup-progress">
+            <summary>
+              <span class="notif-group-text"><strong>Print progress</strong><small>Started, complete, paused, layer checkpoint</small></span>
+              <span class="notif-group-pill notif-ev-pill"></span>
+              <svg class="notif-group-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M9 18l6-6-6-6"/></svg>
+            </summary>
+            <div class="notif-group-body">
           <div class="notif-row">
             <div class="notif-info">
               <span class="notif-label">Print complete</span>
@@ -521,6 +733,9 @@
               <input type="checkbox" id="notif-finished-on" />
               <span class="toggle-slider"></span>
             </label>
+          </div>
+          <div class="notif-param">
+            <label class="notif-chip"><input type="checkbox" id="notif-finished-image" /><span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg> Include photo</span></label>
           </div>
 
           <div class="notif-row">
@@ -535,8 +750,43 @@
           </div>
           <div class="notif-param" id="notif-layer-param" style="display:none">
             <label>Notify at layer<input type="number" id="notif-layer-number" value="1" min="1" /></label>
+            <label class="notif-chip"><input type="checkbox" id="notif-layer-image" /><span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg> Include photo</span></label>
           </div>
 
+              <div id="notif-extra-progress"></div>
+            </div>
+          </details>
+          <details class="notif-group notif-group-events" id="notif-evgroup-problems">
+            <summary>
+              <span class="notif-group-text"><strong>Problems</strong><small>Errors, filament runout, possible failure, overheat, offline</small></span>
+              <span class="notif-group-pill notif-ev-pill"></span>
+              <svg class="notif-group-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M9 18l6-6-6-6"/></svg>
+            </summary>
+            <div class="notif-group-body">
+          <div class="notif-row">
+            <div class="notif-info">
+              <span class="notif-label">Nozzle overheat</span>
+              <span class="notif-desc">When the nozzle exceeds a temperature during printing</span>
+            </div>
+            <label class="toggle-switch">
+              <input type="checkbox" id="notif-nozzle-printing-on" />
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+          <div class="notif-param" id="notif-nozzle-printing-param" style="display:none">
+            <label>Temperature (°C)<input type="number" id="notif-nozzle-printing-threshold" value="260" min="1" max="400" /></label>
+          </div>
+
+              <div id="notif-extra-problems"></div>
+            </div>
+          </details>
+          <details class="notif-group notif-group-events" id="notif-evgroup-status">
+            <summary>
+              <span class="notif-group-text"><strong>Reminders and status</strong><small>Nozzle hot or cooled, bed cooled, spool low, firmware, service</small></span>
+              <span class="notif-group-pill notif-ev-pill"></span>
+              <svg class="notif-group-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M9 18l6-6-6-6"/></svg>
+            </summary>
+            <div class="notif-group-body">
           <div class="notif-row">
             <div class="notif-info">
               <span class="notif-label">Nozzle still hot</span>
@@ -553,16 +803,30 @@
 
           <div class="notif-row">
             <div class="notif-info">
-              <span class="notif-label">Nozzle overheat</span>
-              <span class="notif-desc">When the nozzle exceeds a temperature during printing</span>
+              <span class="notif-label">Nozzle cooled down</span>
+              <span class="notif-desc">When the nozzle was hot while idle and has cooled below a set temperature — for power-off automations</span>
             </div>
             <label class="toggle-switch">
-              <input type="checkbox" id="notif-nozzle-printing-on" />
+              <input type="checkbox" id="notif-nozzle-cooled-on" />
               <span class="toggle-slider"></span>
             </label>
           </div>
-          <div class="notif-param" id="notif-nozzle-printing-param" style="display:none">
-            <label>Temperature (°C)<input type="number" id="notif-nozzle-printing-threshold" value="260" min="1" max="400" /></label>
+          <div class="notif-param" id="notif-nozzle-cooled-param" style="display:none">
+            <label>Temperature (°C)<input type="number" id="notif-nozzle-cooled-threshold" value="50" min="1" max="400" /></label>
+          </div>
+
+          <div class="notif-row">
+            <div class="notif-info">
+              <span class="notif-label">Bed cooled down</span>
+              <span class="notif-desc">When the print bed has cooled below a set temperature — for power-off automations and safe part removal</span>
+            </div>
+            <label class="toggle-switch">
+              <input type="checkbox" id="notif-bed-cooled-on" />
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+          <div class="notif-param" id="notif-bed-cooled-param" style="display:none">
+            <label>Temperature (°C)<input type="number" id="notif-bed-cooled-threshold" value="40" min="1" max="120" /></label>
           </div>
 
           <div class="notif-row">
@@ -579,9 +843,12 @@
             <label>Remaining (g)<input type="number" id="notif-spool-low-threshold" value="100" min="1" max="5000" /></label>
           </div>
 
+              <div id="notif-extra-status"></div>
+            </div>
+          </details>
+          <p class="report-desc" id="notif-events-note">Events are sent to every channel that is switched on above.</p>
         </div>
         <div class="modal-actions">
-          <button id="btn-notif-test" class="btn btn-secondary">Send test</button>
           <button id="btn-notif-save" class="btn btn-primary">Save</button>
         </div>
       </div>
@@ -596,10 +863,16 @@
 
         <div class="backup-section">
           <h4>Download backup</h4>
-          <p class="backup-desc">Printers, history, spool-tray links and notification settings.</p>
+          <p class="backup-desc">Printers, history, spool links, users, settings, notifications, the print queue's
+            jobs and print requests.</p>
           <label class="backup-checkbox-row">
             <input type="checkbox" id="backup-include-secrets" />
             <span>Include secrets (printer access codes) — off by default; without them, codes must be re-entered after restoring</span>
+          </label>
+          <label class="backup-checkbox-row">
+            <input type="checkbox" id="backup-include-files" />
+            <span>Include files — the queue's g-code files and previews, files sent with print requests and pictures of
+              finished prints. Can make the backup large. Automatic backups leave them out.</span>
           </label>
           <button id="btn-backup-download" class="btn btn-primary">Download backup</button>
         </div>
@@ -630,6 +903,7 @@
           </button>
           <h3>Features</h3>
         </div>
+        <p id="features-auth-warning" class="login-off-note" hidden>⚠ Login is switched off (<code>AUTH_ENABLED=false</code>). Anyone on your network can use Spooler, so features that act on the printers are locked off.</p>
         <div id="features-list" class="features-list"></div>
       </div>
       <!-- Integrations sub-page -->
@@ -638,16 +912,87 @@
           <button id="btn-settings-back-integrations" class="settings-back-btn">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 18l-6-6 6-6"/></svg>
           </button>
-          <h3>Integrations</h3>
+          <h3>Services and data</h3>
         </div>
         <p class="integrations-warning">Changes here affect connections to other services.</p>
         <div id="integrations-list"></div>
+        <div class="integrations-catalogue">
+          <h4>Spoolman filament catalogue</h4>
+          <p class="report-desc">Adds a brand's filament types (material, colour, weight) from the open SpoolmanDB to Spoolman so you can pick them when adding a spool. It creates filament types only, not spools, and skips any that already exist. Needs Spoolman running and internet access.</p>
+          <div class="catalogue-row">
+            <select id="import-brand" aria-label="Brand"><option value="">Loading brands…</option></select>
+            <button id="btn-import-filaments" class="btn btn-secondary btn-sm" title="Import this brand's filaments from SpoolmanDB">Import</button>
+          </div>
+        </div>
         <div class="modal-actions">
           <button id="btn-integrations-save" class="btn btn-primary">Save</button>
         </div>
         <div class="integrations-server-settings">
           <h4>Server setup (change in .env)</h4>
           <div id="integrations-server-settings-list" class="integrations-server-grid"></div>
+        </div>
+      </div>
+      <!-- API access sub-page -->
+      <div id="settings-api" style="display:none">
+        <div class="settings-subpage-header">
+          <button id="btn-settings-back-api" class="settings-back-btn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 18l-6-6 6-6"/></svg>
+          </button>
+          <h3>API access</h3>
+        </div>
+        <p class="report-desc">Lets another program read your print history, pictures and statistics, and change reference numbers, using a key you create here. A key opens only this API, nothing else in Spooler. See docs/external-api.md for the endpoints.</p>
+        <div class="notif-row option-row">
+          <div class="notif-info">
+            <span class="notif-label">Allow API access</span>
+            <span class="notif-desc" id="api-address"></span>
+          </div>
+          <label class="toggle-switch">
+            <input id="api-enabled" type="checkbox" />
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+        <div class="feature-group-title">API keys</div>
+        <div id="api-token-list"></div>
+        <div id="api-new-key" class="api-new-key" hidden></div>
+        <div class="feature-group-title">Create a key</div>
+        <div class="api-create">
+          <input id="api-key-name" type="text" maxlength="60" placeholder="Name, e.g. the program using it" />
+          <select id="api-key-scope">
+            <option value="read">Read only</option>
+            <option value="write">Read + change reference numbers</option>
+            <option value="upload">Upload to the queue (for a slicer)</option>
+            <option value="requests">Ask for prints (a request page or a web shop)</option>
+          </select>
+          <button id="btn-api-create" class="btn btn-primary btn-sm">Create</button>
+        </div>
+      </div>
+      <!-- Users and roles sub-page -->
+      <div id="settings-users" style="display:none">
+        <div class="settings-subpage-header">
+          <button id="btn-settings-back-users" class="settings-back-btn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 18l-6-6 6-6"/></svg>
+          </button>
+          <h3>Users and roles</h3>
+        </div>
+        <p class="report-desc">Give other people their own login. Each user has a role, and a role is just the set of things it is allowed to do. The built-in Admin role always has full access; Operator and Viewer are a starting point you can edit.</p>
+
+        <div class="feature-group-title">Users</div>
+        <div id="users-list"></div>
+        <div class="feature-group-title">Add a user</div>
+        <div class="api-create">
+          <input id="new-user-name" type="text" maxlength="40" placeholder="Username" />
+          <input id="new-user-pass" type="password" maxlength="200" placeholder="Password (min. 6)" />
+          <select id="new-user-role"></select>
+          <button id="btn-add-user" class="btn btn-primary btn-sm">Add</button>
+        </div>
+
+        <div class="feature-group-title" style="margin-top:1.4em">Roles</div>
+        <div id="roles-list"></div>
+        <div class="feature-group-title">Add a role</div>
+        <div class="api-create">
+          <input id="new-role-name" type="text" maxlength="40" placeholder="Role name, e.g. kids" />
+          <input id="new-role-label" type="text" maxlength="80" placeholder="Description (optional)" />
+          <button id="btn-add-role" class="btn btn-primary btn-sm">Create</button>
         </div>
       </div>
       <!-- Change password sub-page -->
@@ -689,7 +1034,21 @@
 
   <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
   <script src="/config.js"></script>
-  <script src="app.js?v=54"></script>
+  <script src="app-core.js?v=111"></script>
+  <script src="app-render.js?v=110"></script>
+  <script src="app-settings.js?v=121"></script>
+  <script src="app-files.js?v=94"></script>
+  <script src="app-integrations.js?v=109"></script>
+  <script src="app-stats.js?v=92"></script>
+  <script src="app-spools.js?v=87"></script>
+  <script src="app-control.js?v=20"></script>
+  <script src="app-service.js?v=94"></script>
+  <script src="app-queue.js?v=36"></script>
+  <script src="app-requests.js?v=3"></script>
+  <script src="app-users.js?v=1"></script>
+  <script src="app-me.js?v=2"></script>
+  <script src="app-nav.js?v=3"></script>
+  <script src="app-boot.js?v=92"></script>
   <script>
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("/sw.js").catch(() => {});

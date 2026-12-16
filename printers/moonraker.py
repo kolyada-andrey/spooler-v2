@@ -9,13 +9,17 @@ Default Moonraker port: 7125.
 
 import asyncio
 import json
+import logging
 import urllib.error
 import urllib.parse
 import urllib.request
 
 import state
 from printers.base import PrinterConnection
+from uploads import UploadError, forward_timeout, post_multipart_file
 from printers.protocol import CMD_PAUSE, CMD_RESUME, CMD_STOP
+
+log = logging.getLogger(__name__)
 
 POLL_INTERVAL = 2.0
 
@@ -56,8 +60,10 @@ def categorize_moonraker_message(message: str) -> str:
 
 
 class MoonrakerConnection(PrinterConnection):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, printer_type="moonraker", **kwargs)
+    def __init__(self, printer_id: str, ip: str, name: str,
+                 mainboard_id: str = "", access_code: str = "") -> None:
+        super().__init__(printer_id, ip, name, mainboard_id,
+                         printer_type="moonraker", access_code=access_code)
         self._base = f"http://{self.ip}:7125"
         self._expected_filament_mm = 0.0
         self._expected_print_time_s = 0
@@ -91,15 +97,18 @@ class MoonrakerConnection(PrinterConnection):
     # ── Connection loop ───────────────────────────────────────────────────────
 
     async def connect(self) -> None:
-        print(f"[Printer {self.name}] Connecting to Moonraker at {self._base} …")
+        log.info(f"[Printer {self.name}] Connecting to Moonraker at {self._base} …")
         fail_streak = 0
         while True:
             try:
                 raw = await self._req("GET", _QUERY_PATH)
+                self._mark_seen()
                 fail_streak = 0
                 if not self.connected:
                     self.connected = True
-                    print(f"[Printer {self.name}] Connected!")
+                    log.info(f"[Printer {self.name}] Connected!")
+                    self._track_connection_for_notifications()
+                    await self._fetch_version()
                     await self._broadcast_state()
                 self._apply_status(raw.get("result", {}).get("status", {}))
                 await self._check_print_transition()
@@ -107,18 +116,37 @@ class MoonrakerConnection(PrinterConnection):
             except Exception as e:
                 fail_streak += 1
                 if self.connected or fail_streak == 1:
-                    print(f"[Printer {self.name}] Error: {e}")
+                    log.warning(f"[Printer {self.name}] Error: {e}")
                 if self.connected:
                     self.connected = False
                     await self._broadcast_state()
+                self._track_connection_for_notifications()
                 await asyncio.sleep(POLL_INTERVAL * 3)
                 continue
             await asyncio.sleep(POLL_INTERVAL)
+
+    async def _fetch_version(self) -> None:
+        """Klipper's own version from /printer/info (software_version). Not yet
+        confirmed against a real Moonraker host; any failure just leaves the
+        version unknown."""
+        try:
+            info = await self._req("GET", "/printer/info")
+            version = ((info or {}).get("result") or {}).get("software_version")
+            if version:
+                self.attrs = {**(self.attrs or {}), "FirmwareVersion": str(version)}
+                self._note_firmware()
+        except Exception as e:
+            log.warning(f"[Printer {self.name}] Could not read the Klipper version: {type(e).__name__}")
 
     # ── Status mapping ────────────────────────────────────────────────────────
 
     def _apply_status(self, status: dict) -> None:
         ps  = status.get("print_stats") or {}
+        # print_stats.info.{current_layer,total_layer} only exist once the gcode
+        # itself calls SET_PRINT_STATS_INFO (most slicers' Klipper flavor does
+        # this automatically); absent that, both stay 0 and the frontend shows
+        # no layer count at all rather than a misleading "Layer 0".
+        pi  = ps.get("info") or {}
         ds  = status.get("display_status") or {}
         ext = status.get("extruder") or {}
         bed = status.get("heater_bed") or {}
@@ -159,8 +187,8 @@ class MoonrakerConnection(PrinterConnection):
         self.status = {
             "PrintInfo": {
                 "Status":         status_code,
-                "CurrentLayer":   0,
-                "TotalLayer":     0,
+                "CurrentLayer":   int(pi.get("current_layer") or 0),
+                "TotalLayer":     int(pi.get("total_layer") or 0),
                 "CurrentTicks":   round(progress),
                 "TotalTicks":     100,
                 "PrintTime":      round(print_duration),
@@ -200,7 +228,7 @@ class MoonrakerConnection(PrinterConnection):
             if pt:
                 self._expected_print_time_s = int(pt)
             if self._expected_filament_mm or self._expected_print_time_s:
-                print(f"[Printer {self.name}] File metadata: "
+                log.info(f"[Printer {self.name}] File metadata: "
                       f"{self._expected_filament_mm:.0f}mm / {self._expected_print_time_s}s")
         except Exception:
             pass
@@ -217,7 +245,7 @@ class MoonrakerConnection(PrinterConnection):
                 await self._req("POST", "/printer/print/cancel")
             return True
         except Exception as e:
-            print(f"[Printer {self.name}] Command failed: {e}")
+            log.warning(f"[Printer {self.name}] Command failed: {e}")
             return False
 
     # ── File operations ────────────────────────────────────────────────────────
@@ -258,6 +286,29 @@ class MoonrakerConnection(PrinterConnection):
             })
         return result
 
+    supports_upload = True
+
+    async def upload_file(self, local_path, remote_name: str, start_after: bool = False) -> bool:
+        size = local_path.stat().st_size
+        loop = asyncio.get_running_loop()
+        fields = {"root": "gcodes"}
+        if start_after:
+            fields["print"] = "true"
+        headers = {"X-Api-Key": self.access_code} if self.access_code else {}
+
+        def _send():
+            return post_multipart_file(self.ip, 7125, "/server/files/upload", fields, "file",
+                                       remote_name, local_path, headers=headers,
+                                       timeout=forward_timeout(size))
+        try:
+            status, body = await loop.run_in_executor(None, _send)
+        except OSError as e:
+            raise UploadError(f"Could not reach the printer: {e}") from e
+        if status not in (200, 201):
+            raise UploadError(f"Moonraker rejected the upload (HTTP {status}): "
+                              f"{body.decode('utf-8', errors='replace')[:300]}")
+        return True
+
     async def start_print_file(self, filename: str, print_opts: dict | None = None) -> bool:
         name = filename.lstrip("/")
         try:
@@ -265,7 +316,7 @@ class MoonrakerConnection(PrinterConnection):
             await self._req("POST", path)
             return True
         except Exception as e:
-            print(f"[Printer {self.name}] Start print failed: {e}")
+            log.warning(f"[Printer {self.name}] Start print failed: {e}")
             return False
 
     async def delete_file_moonraker(self, filename: str) -> bool:
@@ -274,5 +325,5 @@ class MoonrakerConnection(PrinterConnection):
             await self._req("DELETE", f"/server/files/gcodes/{urllib.parse.quote(name)}")
             return True
         except Exception as e:
-            print(f"[Printer {self.name}] Delete failed: {e}")
+            log.warning(f"[Printer {self.name}] Delete failed: {e}")
             return False
