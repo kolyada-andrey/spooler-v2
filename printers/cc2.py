@@ -188,6 +188,8 @@ class CC2Connection(PrinterConnection):
         self._canvas_synced: dict[str, tuple[str, str, str] | None] = {}
         self._canvas_sync_task: asyncio.Task | None = None
         self._canvas_retry_at = 0.0
+        self._canvas_sync_active_tray = -1
+        self._canvas_job_hint: tuple[str, str, str, str, str, str] | None = None
         self._single_spool_confirmed = False
         self._pending_thumb_fut: asyncio.Future | None = None
         self._pending_meta_fut:  asyncio.Future | None = None
@@ -207,6 +209,8 @@ class CC2Connection(PrinterConnection):
     async def connect(self) -> None:
         self._prev_active_tray_id = -2
         self._canvas_report = {}
+        self._canvas_sync_active_tray = -1
+        self._canvas_job_hint = None
         self._cc2_state.pop("canvas_info", None)
         if not AIOMQTT_AVAILABLE:
             log.warning(f"[Printer {self.name}] aiomqtt not installed — CC2 unavailable")
@@ -578,7 +582,7 @@ class CC2Connection(PrinterConnection):
                 # carries fresh print_status, so transitions must be checked
                 # here too or a print start/end seen only via polling is missed.
                 await self._check_print_transition()
-                if "canvas_info" in updates:
+                if "canvas_info" in updates or self._current_print_metadata:
                     self._queue_canvas_sync()
                 await self._broadcast_state()
             return
@@ -590,7 +594,7 @@ class CC2Connection(PrinterConnection):
         deep_merge(self._cc2_state, result)
         self._apply_cc2_status()
         await self._check_print_transition()
-        if "canvas_info" in result:
+        if "canvas_info" in result or self._current_print_metadata:
             self._queue_canvas_sync()
         await self._broadcast_state()
 
@@ -685,6 +689,27 @@ class CC2Connection(PrinterConnection):
     def _has_canvas(self) -> bool:
         return bool(self._canvas_trays())
 
+    def _canvas_print_hint(self) -> tuple[str, str, str, str, str, str] | None:
+        """Use a named single-material job to disambiguate its actual active tray."""
+        metadata = self._current_print_metadata or {}
+        colors = metadata.get("color_map")
+        filename = self._current_filename
+        tray = self._active_canvas_tray()
+        if (tray < 0 or not self._print_is_active()
+                or not self._same_filename(str(metadata.get("filename") or ""), filename)
+                or not isinstance(colors, list) or len(colors) != 1 or not isinstance(colors[0], dict)):
+            return None
+        profile = parse_cc2_filename(filename)
+        name = profile.get("display_name", "").casefold()
+        vendor = profile.get("vendor_name", "").casefold()
+        if not name or not vendor:
+            return None
+        material, color = profile["material"], profile["color_hex"]
+        reported_color = str(colors[0].get("color") or "").strip().lstrip("#").upper()
+        if reported_color and reported_color != color:
+            return None
+        return filename, str(tray), material, color, vendor, name
+
     def _queue_canvas_sync(self) -> None:
         report: dict[str, tuple[str, str, str] | None] = {}
         for tray in self._canvas_trays():
@@ -700,9 +725,14 @@ class CC2Connection(PrinterConnection):
                 brand = str(tray.get("brand") or "").strip().casefold()
                 if material and len(color) == 6 and all(c in "0123456789ABCDEF" for c in color):
                     report[str(tray_id)] = (material, color, brand)
-        if report != self._canvas_report:
+        hint = self._canvas_print_hint()
+        active = self._active_canvas_tray()
+        if (report != self._canvas_report or hint != self._canvas_job_hint
+                or (active >= 0 and active != self._canvas_sync_active_tray)):
             self._canvas_report = report
+            self._canvas_job_hint = hint
             self._canvas_retry_at = 0.0
+        self._canvas_sync_active_tray = active
         if not is_enabled("spoolman") or time.monotonic() < self._canvas_retry_at:
             return
         if self._canvas_sync_task and not self._canvas_sync_task.done():
@@ -723,6 +753,7 @@ class CC2Connection(PrinterConnection):
             return
         if report != self._canvas_report or not self.connected:
             return
+        hint = self._canvas_print_hint()
 
         links = state.tray_map.get(self.id, {})
         taken = Counter(spool for slots in state.tray_map.values() for spool in slots.values())
@@ -752,6 +783,13 @@ class CC2Connection(PrinterConnection):
                 and (not brand or brand == "generic"
                      or str(spool.get("vendor") or "").strip().casefold() == brand)
             ]
+            if previous is None and len(matches) != 1 and hint and hint[1:4] == (key, material, color):
+                _, _, _, _, vendor, name = hint
+                named = [spool_id for spool_id in matches
+                         if str(index[spool_id].get("vendor") or "").strip().casefold() == vendor
+                         and str(index[spool_id].get("filament_name") or "").strip().casefold() == name]
+                if named:
+                    matches = named
             if previous in matches:
                 proposals[key] = previous
             elif len(matches) == 1:
@@ -795,6 +833,7 @@ class CC2Connection(PrinterConnection):
         await state.broadcast_to_browsers({"type": "tray_map", "tray_map": state.tray_map})
         for key, spool_id in changed.items():
             if spool_id is not None and links.get(key) == spool_id:
+                log.info("[Printer %s] CANVAS slot %s auto-assigned spool %s", self.name, int(key) + 1, spool_id)
                 await loop.run_in_executor(None, spoolman_set_location, spool_id, self.id)
             previous = before.get(key)
             if previous is not None and previous not in links.values():
@@ -931,6 +970,7 @@ class CC2Connection(PrinterConnection):
     async def _auto_link_spools_from_metadata(self, meta: dict) -> None:
         """Auto-assign an external spool using filename and file metadata."""
         if self._has_canvas():
+            self._queue_canvas_sync()
             return
         color_map = meta.get("color_map")
         meta_filename = str(meta.get("filename") or "")

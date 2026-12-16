@@ -601,6 +601,7 @@ def fetch_spool_index() -> dict:
         f = sp.get("filament") or {}
         index[sp.get("id")] = {
             "name": " ".join(x for x in ((f.get("vendor") or {}).get("name"), f.get("material"), f.get("name")) if x) or None,
+            "filament_name": f.get("name") or None,
             "material": f.get("material") or None,
             "vendor": (f.get("vendor") or {}).get("name") or None,
             "color_hex": f.get("color_hex") or None,

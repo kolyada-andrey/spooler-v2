@@ -238,6 +238,75 @@ async def test_canvas_does_not_guess_ambiguous_spool_links(printer, monkeypatch,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("other_spool", [False, True])
+async def test_canvas_retries_an_unlinked_tray_when_it_becomes_active(printer, monkeypatch, other_spool):
+    index = {3: {"material": "PLA", "color_hex": "20B270"}} if other_spool else {}
+    existing = {"1": 3} if other_spool else {}
+    monkeypatch.setattr(state, "tray_map", {})
+    monkeypatch.setattr("printers.cc2.fetch_spool_index", lambda: index)
+    monkeypatch.setattr("printers.cc2.save_tray_map", lambda _: None)
+    monkeypatch.setattr("printers.cc2.spoolman_set_location", lambda *_: None)
+    monkeypatch.setattr(printer, "_update_filament_density", lambda: None)
+    canvas = {"active_tray_id": -1, "canvas_list": [{"connected": 1, "tray_list": [{
+        "tray_id": 0, "status": 1, "filament_type": "PETG", "filament_color": "#6C6B70",
+    }]}]}
+    if other_spool:
+        canvas["canvas_list"][0]["tray_list"].append({
+            "tray_id": 1, "status": 1, "filament_type": "PLA", "filament_color": "#20B270",
+        })
+    printer._cc2_state["canvas_info"] = canvas
+
+    printer._queue_canvas_sync()
+    await printer._canvas_sync_task
+    assert state.tray_map.get("pid1", {}) == existing
+
+    index[6] = {"material": "PETG", "color_hex": "6C6B70"}
+    canvas["active_tray_id"] = 0
+    canvas["canvas_list"][0]["tray_list"][0]["status"] = 2
+    printer._queue_canvas_sync()
+    await printer._canvas_sync_task
+
+    assert state.tray_map["pid1"] == {"0": 6, **existing}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("colors, matching_spools, expected", [(1, 1, 6), (2, 1, None), (1, 2, None)])
+async def test_canvas_active_tray_uses_current_job_profile_to_break_a_tie(
+    printer, monkeypatch, colors, matching_spools, expected,
+):
+    filename = "ECC2@VENDOR=Bambu Lab@PROFILE=Bambu PETG Basic Gray@MATERIAL=PETG@COLOR=#6C6B70.gcode"
+    printer._current_filename = filename
+    printer._cc2_state["print_status"] = {"state": "printing"}
+    printer._cc2_state["canvas_info"] = {"active_tray_id": 0, "canvas_list": [{
+        "connected": 1, "tray_list": [{
+            "tray_id": 0, "status": 2, "brand": "Generic", "filament_type": "PETG", "filament_color": "#6C6B70",
+        }],
+    }]}
+    printer.status["canvas_info"] = printer._cc2_state["canvas_info"]
+    index = {sid: {"material": "PETG", "color_hex": "6C6B70", "vendor": "Bambu Lab", "filament_name": name}
+             for sid, name in [(6, "Gray"), (7, "Other Gray" if matching_spools == 1 else "Gray")]}
+    monkeypatch.setattr(state, "tray_map", {})
+    monkeypatch.setattr("printers.cc2.fetch_spool_index", lambda: index)
+    monkeypatch.setattr("printers.cc2.save_tray_map", lambda _: None)
+    monkeypatch.setattr("printers.cc2.spoolman_set_location", lambda *_: None)
+    monkeypatch.setattr(printer, "_update_filament_density", lambda: None)
+    printer._acct = PrintAccounting(filename=filename)
+    printer._acct.observe(724)
+
+    printer._queue_canvas_sync()
+    await printer._canvas_sync_task
+    assert not state.tray_map
+
+    metadata = {"filename": filename, "color_map": [{"t": t, "color": "#6C6B70"} for t in range(colors)]}
+    printer._current_print_metadata = metadata
+    await printer._auto_link_spools_from_metadata(metadata)
+    await printer._canvas_sync_task
+
+    assert state.tray_map.get("pid1", {}).get("0") == expected
+    assert printer._acct.finish() == {expected: 724}
+
+
+@pytest.mark.asyncio
 async def test_metadata_assigns_single_spool_without_creating_a_canvas_slot(
     printer, monkeypatch,
 ):
