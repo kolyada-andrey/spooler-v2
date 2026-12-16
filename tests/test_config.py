@@ -13,6 +13,19 @@ def test_default_value_when_nothing_set():
     assert config.source_of("spoolman.url") == "default"
 
 
+def test_cc2_canvas_palette_accepts_normalized_hex_mappings_and_rejects_bad_updates():
+    key = "spoolman.cc2_canvas_palette"
+    value = "petg:#c0c0c0 = #6c6b70; PLA:#077747=#20B270"
+    config_set(key, value)
+    assert config.parse_cc2_canvas_palette(get(key)) == {
+        ("PETG", "C0C0C0"): "6C6B70", ("PLA", "077747"): "20B270",
+    }
+    for invalid in ("PETG:gray=black", "PLA:#077747=#20B270;pla:077747=20B271"):
+        with pytest.raises(ConfigError):
+            config_set(key, invalid)
+        assert get(key) == value
+
+
 def test_env_var_used_when_no_stored_override(monkeypatch):
     monkeypatch.setenv("SPOOLMAN_URL", "http://192.168.1.50:7912")
     assert get("spoolman.url") == "http://192.168.1.50:7912"

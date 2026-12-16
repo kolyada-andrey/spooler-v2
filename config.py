@@ -19,6 +19,7 @@ user out, so they stay env-var-only and read-only in the UI.
 import logging
 import json
 import os
+import re
 import stat
 import threading
 import time
@@ -82,6 +83,9 @@ FIELDS: dict = {
     "spoolman.external_url": Field(
         key="spoolman.external_url", label="Spoolman URL for the browser (optional)", type="url", default="",
         schemes=("http", "https"), env="SPOOLMAN_EXTERNAL_URL",
+    ),
+    "spoolman.cc2_canvas_palette": Field(
+        key="spoolman.cc2_canvas_palette", label="CC2 CANVAS palette mappings (optional)", type="text", default="",
     ),
     "slicer.url": Field(
         key="slicer.url", label="Slicer URL", type="url", default="", schemes=("http", "https"),
@@ -156,6 +160,23 @@ class ConfigError(Exception):
     pass
 
 
+def parse_cc2_canvas_palette(value: str) -> dict[tuple[str, str], str]:
+    """Parse MATERIAL:#CANVAS_RGB=#SPOOLMAN_RGB entries separated by semicolons."""
+    palette = {}
+    for entry in value.upper().split(";"):
+        if not entry.strip():
+            continue
+        match = re.fullmatch(r"\s*([A-Z0-9+_-]+)\s*:\s*#?([A-F0-9]{6})\s*=\s*#?([A-F0-9]{6})\s*", entry)
+        if not match:
+            raise ConfigError("Use MATERIAL:#CANVAS_RGB=#SPOOLMAN_RGB, separated by semicolons.")
+        material, canvas_color, spool_color = match.groups()
+        key = (material, canvas_color)
+        if key in palette:
+            raise ConfigError(f"CANVAS palette already has a mapping for {material} #{canvas_color}.")
+        palette[key] = spool_color
+    return palette
+
+
 def _load_overrides() -> dict:
     try:
         return json.loads(INTEGRATIONS_FILE.read_text())
@@ -224,6 +245,10 @@ def get(key: str):
 
 
 def _validate(field: Field, value):
+    if field.key == "spoolman.cc2_canvas_palette":
+        value = str(value).strip()
+        parse_cc2_canvas_palette(value)
+        return value
     if field.type == "url":
         if value == "":
             return value  # clearing an optional URL field is fine

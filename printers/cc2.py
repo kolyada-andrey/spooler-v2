@@ -13,6 +13,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+import config
 import state
 from features import is_enabled
 from persistence import dump_raw_message, save_tray_map
@@ -184,8 +185,8 @@ class CC2Connection(PrinterConnection):
         self._extruded_this_print = False  # this print has had a non-zero duration
         self._unanswered          = 0  # requests sent since the printer last answered this client
         self._prev_active_tray_id = -2  # sentinel: not yet seen
-        self._canvas_report: dict[str, tuple[str, str, str] | None] = {}
-        self._canvas_synced: dict[str, tuple[str, str, str] | None] = {}
+        self._canvas_report: dict[str, tuple[str, str, str, str | None] | None] = {}
+        self._canvas_synced: dict[str, tuple[str, str, str, str | None] | None] = {}
         self._canvas_sync_task: asyncio.Task | None = None
         self._canvas_retry_at = 0.0
         self._canvas_sync_active_tray = -1
@@ -711,8 +712,15 @@ class CC2Connection(PrinterConnection):
         return filename, str(tray), material, color, vendor, name
 
     def _queue_canvas_sync(self) -> None:
-        report: dict[str, tuple[str, str, str] | None] = {}
-        for tray in self._canvas_trays():
+        trays = self._canvas_trays()
+        palette = {}
+        try:
+            if trays:
+                palette = config.parse_cc2_canvas_palette(str(config.get("spoolman.cc2_canvas_palette")))
+        except config.ConfigError:
+            pass
+        report: dict[str, tuple[str, str, str, str | None] | None] = {}
+        for tray in trays:
             tray_id = tray.get("tray_id")
             if type(tray_id) is not int or not 0 <= tray_id < self.tray_slots:
                 continue
@@ -724,7 +732,8 @@ class CC2Connection(PrinterConnection):
                 color = str(tray.get("filament_color") or "").strip().lstrip("#").upper()
                 brand = str(tray.get("brand") or "").strip().casefold()
                 if material and len(color) == 6 and all(c in "0123456789ABCDEF" for c in color):
-                    report[str(tray_id)] = (material, color, brand)
+                    mapped_color = palette.get((material, color)) if brand in ("", "generic", "elegoo") else None
+                    report[str(tray_id)] = (material, color, brand, mapped_color)
         hint = self._canvas_print_hint()
         active = self._active_canvas_tray()
         if (report != self._canvas_report or hint != self._canvas_job_hint
@@ -772,18 +781,19 @@ class CC2Connection(PrinterConnection):
                 else:
                     self._canvas_synced[key] = None
                 continue
-            material, color, brand = profile
+            material, color, brand, mapped_color = profile
+            target_color = mapped_color or color
             matches = [
                 spool_id for spool_id, spool in index.items()
                 if type(spool_id) is int and taken[spool_id] <= int(spool_id == previous)
                 and spool.get("location") not in other_locations and not spool.get("archived")
                 and str(spool.get("material") or "").upper() == material
-                and str(spool.get("color_hex") or "").lstrip("#").upper() == color
+                and str(spool.get("color_hex") or "").lstrip("#").upper() == target_color
                 and (spool.get("remaining_g") is None or spool["remaining_g"] > 0)
-                and (not brand or brand == "generic"
+                and (mapped_color or not brand or brand == "generic"
                      or str(spool.get("vendor") or "").strip().casefold() == brand)
             ]
-            if previous is None and len(matches) != 1 and hint and hint[1:4] == (key, material, color):
+            if not mapped_color and previous is None and len(matches) != 1 and hint and hint[1:4] == (key, material, color):
                 _, _, _, _, vendor, name = hint
                 named = [spool_id for spool_id in matches
                          if str(index[spool_id].get("vendor") or "").strip().casefold() == vendor

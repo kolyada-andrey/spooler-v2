@@ -238,6 +238,44 @@ async def test_canvas_does_not_guess_ambiguous_spool_links(printer, monkeypatch,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("duplicate_gray", [False, True])
+async def test_canvas_applies_palette_mappings_to_loaded_slots_before_printing(printer, monkeypatch, duplicate_gray):
+    from config import set as set_config
+
+    palette = "PETG:#C0C0C0=#6C6B70; PLA:#CC00CC=#800080; PLA:#077747=#20B270"
+    index = {
+        6: {"material": "PETG", "color_hex": "6C6B70", "vendor": "Bambu Lab"},
+        11: {"material": "PLA", "color_hex": "800080", "vendor": "Kingroon"},
+        3: {"material": "PLA", "color_hex": "20B270", "vendor": "ELEGOO"},
+    }
+    if duplicate_gray:
+        index[16] = dict(index[6])
+    monkeypatch.setattr(state, "tray_map", {})
+    monkeypatch.setattr("printers.cc2.fetch_spool_index", lambda: index)
+    monkeypatch.setattr("printers.cc2.save_tray_map", lambda _: None)
+    monkeypatch.setattr("printers.cc2.spoolman_set_location", lambda *_: None)
+    monkeypatch.setattr(printer, "_update_filament_density", lambda: None)
+    printer._cc2_state["canvas_info"] = {"active_tray_id": -1, "canvas_list": [{
+        "connected": 1, "tray_list": [
+            {"tray_id": slot, "status": 1, "brand": "ELEGOO", "filament_type": material, "filament_color": color}
+            for slot, material, color in [(3, "PETG", "#C0C0C0"), (0, "PLA", "#CC00CC"), (2, "PLA", "#077747")]
+        ],
+    }]}
+    printer._queue_canvas_sync()
+    await printer._canvas_sync_task
+    assert not state.tray_map
+
+    set_config("spoolman.cc2_canvas_palette", palette)
+    printer._queue_canvas_sync()
+    await printer._canvas_sync_task
+
+    expected = {"0": 11, "2": 3}
+    if not duplicate_gray:
+        expected["3"] = 6
+    assert state.tray_map["pid1"] == expected
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("other_spool", [False, True])
 async def test_canvas_retries_an_unlinked_tray_when_it_becomes_active(printer, monkeypatch, other_spool):
     index = {3: {"material": "PLA", "color_hex": "20B270"}} if other_spool else {}
