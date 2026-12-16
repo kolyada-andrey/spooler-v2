@@ -111,7 +111,7 @@ def tray_setup(monkeypatch):
     monkeypatch.setattr(ws_handler, "AUTH_ENABLED", False)
     monkeypatch.setattr(state, "printers", {"p": p})
     monkeypatch.setattr(state, "tray_map", {})
-    monkeypatch.setattr(ws_handler, "save_tray_map", lambda m: None)
+    monkeypatch.setattr(ws_handler, "save_tray_map", lambda *_: None)
 
     async def nobody(_msg):
         pass

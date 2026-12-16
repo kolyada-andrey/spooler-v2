@@ -6,10 +6,13 @@ import json
 import pytest
 
 import auth
+import persistence
 import state
 import users
 import ws_handler
 from printers.base import PrinterConnection
+from printers.cc2 import CC2Connection
+from printaccount import PrintAccounting
 
 
 class WS:
@@ -47,7 +50,7 @@ def setup(monkeypatch):
         pass
     monkeypatch.setattr(state, "broadcast_to_browsers", nobody)
     monkeypatch.setattr(ws_handler, "save_printers", lambda printers: None)
-    monkeypatch.setattr(ws_handler, "save_tray_map", lambda m: None)
+    monkeypatch.setattr(ws_handler, "save_tray_map", lambda *_: None)
     return p, calls
 
 
@@ -119,6 +122,47 @@ async def test_link_tray_rebuilds_the_inventory_and_announces_it(setup, monkeypa
     assert state.tray_map == {"a": {"0": 3}}
     assert rebuilt == [True]
     assert seen and seen[0]["printer_id"] == "a"
+
+
+async def test_manual_cc2_assignment_survives_reload_and_canvas_updates(monkeypatch):
+    p = CC2Connection("a", "10.0.0.1", "A")
+    p.connected = True
+    state.printers["a"] = p
+    monkeypatch.setattr(ws_handler, "save_tray_map", persistence.save_tray_map)
+    monkeypatch.setattr(ws_handler, "spoolman_set_location", lambda *_: None)
+    monkeypatch.setattr(ws_handler, "spoolman_release", lambda *_: None)
+    monkeypatch.setattr("printers.cc2.spoolman_set_location", lambda *_: None)
+    monkeypatch.setattr(p, "_update_filament_density", lambda: None)
+    monkeypatch.setattr("printers.cc2.fetch_spool_index", lambda: {
+        3: {"material": "PLA", "color_hex": "123456", "vendor": "Elegoo"},
+        7: {"material": "PETG", "color_hex": "ABCDEF", "vendor": "Elegoo"},
+    })
+    p.status["canvas_info"] = {"active_tray_id": 0}
+    p._acct = PrintAccounting()
+    p._acct.observe(120)
+    await _do("boss", action="link_tray", tray_id=0, spool_id=14)
+    assert p._acct.finish() == {14: 120}
+    state.tray_map, state.cc2_manual_tray_links = persistence.load_tray_links()
+    assert persistence.load_tray_map() == {"a": {"0": 14}}
+    assert state.cc2_manual_tray_links == {"a": {"0": 14}}
+
+    tray = {"tray_id": 0, "status": 0, "filament_type": "PLA", "brand": "ELEGOO", "filament_color": "#123456"}
+    other = {"tray_id": 1, "status": 1, "filament_type": "PETG", "brand": "ELEGOO", "filament_color": "#ABCDEF"}
+    p._cc2_state["canvas_info"] = {"active_tray_id": -1, "canvas_list": [{"connected": 1, "tray_list": [tray, other]}]}
+    p._queue_canvas_sync()
+    assert p._canvas_sync_task is not None
+    await p._canvas_sync_task
+    tray["status"] = 1
+    p._queue_canvas_sync()
+    assert p._canvas_sync_task.done()
+    assert persistence.load_tray_links() == ({"a": {"0": 14, "1": 7}}, {"a": {"0": 14}})
+
+    await _do("boss", action="link_tray", tray_id=0, spool_id=None)
+    assert persistence.load_tray_links() == ({"a": {"1": 7}}, {})
+    p._queue_canvas_sync()
+    assert p._canvas_sync_task is not None
+    await p._canvas_sync_task
+    assert persistence.load_tray_links() == ({"a": {"0": 3, "1": 7}}, {})
 
 
 async def test_unknown_actions_need_printer_control():

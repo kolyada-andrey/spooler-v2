@@ -746,8 +746,9 @@ class CC2Connection(PrinterConnection):
             return
         if self._canvas_sync_task and not self._canvas_sync_task.done():
             return
-        pending = {key: value for key, value in report.items()
-                   if key not in self._canvas_synced or self._canvas_synced[key] != value}
+        manual = state.cc2_manual_tray_links.get(self.id, {})
+        pending = {key: value for key, value in report.items() if key not in manual
+                   and (key not in self._canvas_synced or self._canvas_synced[key] != value)}
         if pending:
             self._canvas_sync_task = asyncio.create_task(self._sync_canvas_spools(report, pending))
 
@@ -765,11 +766,14 @@ class CC2Connection(PrinterConnection):
         hint = self._canvas_print_hint()
 
         links = state.tray_map.get(self.id, {})
+        manual = state.cc2_manual_tray_links.get(self.id, {})
         taken = Counter(spool for slots in state.tray_map.values() for spool in slots.values())
         other_locations = {value for pid, printer in state.printers.items() if pid != self.id
                            for value in (pid, printer.name)}
         proposals: dict[str, int | None] = {}
         for key, profile in pending.items():
+            if key in manual:
+                continue
             previous = links.get(key)
             if previous != before.get(key):
                 # The user selected a spool while the inventory was loading.
@@ -827,10 +831,11 @@ class CC2Connection(PrinterConnection):
             return
         state.tray_map[self.id] = links
         try:
-            await loop.run_in_executor(None, save_tray_map, state.tray_map)
+            await loop.run_in_executor(None, save_tray_map, state.tray_map, state.cc2_manual_tray_links)
         except OSError:
+            manual = state.cc2_manual_tray_links.get(self.id, {})
             for key, spool_id in changed.items():
-                if links.get(key) == spool_id:
+                if key not in manual and links.get(key) == spool_id:
                     if key in before:
                         links[key] = before[key]
                     else:

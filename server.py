@@ -72,7 +72,7 @@ import logs
 import uploads
 from backup import check_startup_backup, daily_backup_loop
 from http_handler import run_http, run_https, set_ws_adopter
-from persistence import DATA_DIR, cleanup_orphan_snapshots, load_printers, load_tray_map, migrate_history_ids
+from persistence import DATA_DIR, cleanup_orphan_snapshots, load_printers, load_tray_links, migrate_history_ids
 from printers import PRINTER_TYPES, make_printer
 from push import init_vapid
 from ws_handler import browser_handler
@@ -195,7 +195,7 @@ async def main() -> None:
     if state.printers:
         log.info(f"[Config] Loaded {len(state.printers)} saved printer(s)")
 
-    state.tray_map = load_tray_map()
+    state.tray_map, state.cc2_manual_tray_links = load_tray_links()
     # Keep the shared Spoolman inventory fresh in the background; the config,
     # the external API and the MQTT/HA projection all read the same snapshot.
     spoolman.start_refresher()

@@ -37,6 +37,7 @@ def isolated_data_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(persistence, "PRINTERS_FILE", tmp_path / "printers.json")
     monkeypatch.setattr(persistence, "HISTORY_FILE", tmp_path / "history.json")
     monkeypatch.setattr(persistence, "TRAY_MAP_FILE", tmp_path / "tray_map.json")
+    monkeypatch.setattr(state, "cc2_manual_tray_links", {})
     monkeypatch.setattr(backup, "DATA_DIR", tmp_path)
     monkeypatch.setattr(backup, "BACKUP_DIR", tmp_path / "backups")
     monkeypatch.setattr(backup, "_VERSION_MARKER", tmp_path / ".last_version")

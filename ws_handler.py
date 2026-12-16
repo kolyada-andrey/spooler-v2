@@ -504,23 +504,46 @@ async def handle_browser_message(ws, raw: str) -> None:
         spool_id = msg.get("spool_id")  # int or null
         if pid is None or tray_id is None or not _ws_can_see(ws, pid):
             return
+        p = state.printers.get(pid)
+        is_cc2 = p is not None and p.printer_type == "cc2"
         key = str(tray_id)
         links = state.tray_map.setdefault(pid, {})
         previous = links.get(key)
+        manual = state.cc2_manual_tray_links.setdefault(pid, {}) if is_cc2 else {}
+        previous_manual = manual.get(key)
         if spool_id is None:
             links.pop(key, None)
+            manual.pop(key, None)
         else:
             links[key] = spool_id
-        await loop.run_in_executor(None, save_tray_map, state.tray_map)
+            if is_cc2:
+                manual[key] = spool_id
+        try:
+            await loop.run_in_executor(None, save_tray_map, state.tray_map, state.cc2_manual_tray_links)
+        except OSError:
+            if links.get(key) == spool_id and manual.get(key) == (spool_id if is_cc2 else None):
+                if previous is None:
+                    links.pop(key, None)
+                else:
+                    links[key] = previous
+                if previous_manual is None:
+                    manual.pop(key, None)
+                else:
+                    manual[key] = previous_manual
+            log.warning("Could not save manual tray link for printer %s", pid, exc_info=True)
+            await ws.send(json.dumps({"type": "error", "message": "Could not save the slot assignment."}))
+            return
+        if (is_cc2 and p and spool_id is not None and links.get(key) == spool_id
+                and str((p.status.get("canvas_info") or {}).get("active_tray_id")) == key):
+            p._on_tray_change(links.get(key), from_idle=True)
         await state.broadcast_to_browsers({"type": "tray_map", "tray_map": state.tray_map})
         # Tell the wired channels; spoolman rebuilds the join first, then the
         # bridge republishes (works while the printer is offline). publish_now
         # awaits them in subscription order, so the bridge sees the new join.
         await state.publish_now("tray_map_changed", printer_id=pid)
-        p = state.printers.get(pid)
         if p:
             loop.run_in_executor(None, p._update_filament_density)
-            if spool_id is not None:
+            if spool_id is not None and links.get(key) == spool_id:
                 loop.run_in_executor(None, spoolman_set_location, spool_id, pid)
         # The spool that just left this tray is no longer physically at this
         # printer unless another tray here still links it.

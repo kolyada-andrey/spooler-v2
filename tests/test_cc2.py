@@ -252,7 +252,7 @@ async def test_canvas_applies_palette_mappings_to_loaded_slots_before_printing(p
         index[16] = dict(index[6])
     monkeypatch.setattr(state, "tray_map", {})
     monkeypatch.setattr("printers.cc2.fetch_spool_index", lambda: index)
-    monkeypatch.setattr("printers.cc2.save_tray_map", lambda _: None)
+    monkeypatch.setattr("printers.cc2.save_tray_map", lambda *_: None)
     monkeypatch.setattr("printers.cc2.spoolman_set_location", lambda *_: None)
     monkeypatch.setattr(printer, "_update_filament_density", lambda: None)
     printer._cc2_state["canvas_info"] = {"active_tray_id": -1, "canvas_list": [{
@@ -282,7 +282,7 @@ async def test_canvas_retries_an_unlinked_tray_when_it_becomes_active(printer, m
     existing = {"1": 3} if other_spool else {}
     monkeypatch.setattr(state, "tray_map", {})
     monkeypatch.setattr("printers.cc2.fetch_spool_index", lambda: index)
-    monkeypatch.setattr("printers.cc2.save_tray_map", lambda _: None)
+    monkeypatch.setattr("printers.cc2.save_tray_map", lambda *_: None)
     monkeypatch.setattr("printers.cc2.spoolman_set_location", lambda *_: None)
     monkeypatch.setattr(printer, "_update_filament_density", lambda: None)
     canvas = {"active_tray_id": -1, "canvas_list": [{"connected": 1, "tray_list": [{
@@ -325,7 +325,7 @@ async def test_canvas_active_tray_uses_current_job_profile_to_break_a_tie(
              for sid, name in [(6, "Gray"), (7, "Other Gray" if matching_spools == 1 else "Gray")]}
     monkeypatch.setattr(state, "tray_map", {})
     monkeypatch.setattr("printers.cc2.fetch_spool_index", lambda: index)
-    monkeypatch.setattr("printers.cc2.save_tray_map", lambda _: None)
+    monkeypatch.setattr("printers.cc2.save_tray_map", lambda *_: None)
     monkeypatch.setattr("printers.cc2.spoolman_set_location", lambda *_: None)
     monkeypatch.setattr(printer, "_update_filament_density", lambda: None)
     printer._acct = PrintAccounting(filename=filename)

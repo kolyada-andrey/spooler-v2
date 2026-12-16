@@ -136,15 +136,42 @@ def load_history() -> list:
 
 
 def load_tray_map() -> dict:
+    return load_tray_links()[0]
+
+
+def load_tray_links() -> tuple[dict, dict]:
+    """Load spool IDs and the subset pinned by an explicit CC2 slot assignment."""
     try:
-        return json.loads(TRAY_MAP_FILE.read_text())
+        stored = json.loads(TRAY_MAP_FILE.read_text())
     except (FileNotFoundError, json.JSONDecodeError):
-        return {}
+        return {}, {}
+    tray_map: dict = {}
+    manual_links: dict = {}
+    if not isinstance(stored, dict):
+        return tray_map, manual_links
+    for pid, slots in stored.items():
+        if not isinstance(slots, dict):
+            continue
+        tray_map[pid] = {}
+        for key, link in slots.items():
+            if type(link) is int:
+                tray_map[pid][key] = link
+            elif isinstance(link, dict) and type(link.get("manual_spool_id")) is int:
+                spool_id = link["manual_spool_id"]
+                tray_map[pid][key] = spool_id
+                manual_links.setdefault(pid, {})[key] = spool_id
+    return tray_map, manual_links
 
 
-def save_tray_map(tray_map: dict) -> None:
+def save_tray_map(tray_map: dict, manual_links: dict | None = None) -> None:
     with _TRAY_MAP_LOCK:
-        _atomic_write(TRAY_MAP_FILE, json.dumps(tray_map, indent=2))
+        pins = manual_links or {}
+        stored = {
+            pid: {key: {"manual_spool_id": spool_id} if pins.get(pid, {}).get(key) == spool_id else spool_id
+                  for key, spool_id in tuple(slots.items())}
+            for pid, slots in tuple(tray_map.items())
+        }
+        _atomic_write(TRAY_MAP_FILE, json.dumps(stored, indent=2))
 
 
 def append_history(entry: dict) -> None:
